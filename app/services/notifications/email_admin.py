@@ -214,6 +214,10 @@ def _sample_payload(names: list[str], user: User, company: str) -> dict[str, str
 
 
 def _audience(event_key: str) -> email_brand.Audience:
+    if event_key == "onboarding.joining_form.invite":
+        return "joiner"
+    if event_key == "onboarding.joining_form.submitted":
+        return "joining_copy"
     return "candidate" if event_key.startswith("hiring.candidate.") else "employee"
 
 

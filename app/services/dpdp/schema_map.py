@@ -317,6 +317,11 @@ TABLES: dict[str, TableClassification] = {
     "clearance_templates": _none("Exit clearance checklists by department."),
     "onboarding_templates": _none("Onboarding checklists. No person is attached to one."),
     "onboarding_template_tasks": _none("The lines of those onboarding checklists."),
+    "joining_form_templates": _none(
+        "A joining form's questions: their labels, types and which part of the employee "
+        "record each answer fills. No person is attached to one; the answers live on "
+        "joining_form_requests."
+    ),
     "letter_templates": _none("Letter body templates and their merge fields."),
     "letter_template_fields": _none("The merge fields a template declares."),
     "letter_sequences": _none("Reference-number sequences for issued letters."),
@@ -715,6 +720,25 @@ TABLES: dict[str, TableClassification] = {
     ),
     "candidate_consents": _p(CAND, "recruitment"),
     "candidate_portal_tokens": _p(CAND, "account_security", {"token_hash": "account_security"}),
+    # A joining form sent to a new joiner before they have a record: about them
+    # (a candidate until HR adds them). `answers` is one encrypted blob holding
+    # their PAN, Aadhaar, UAN, ESI and bank account among the rest, so it is
+    # filed under the most sensitive of those. It also names their emergency
+    # contact, mother and spouse, and `cc_emails` the colleagues copied: third
+    # parties whose access requests must reach these rows too.
+    "joining_form_requests": _p(
+        CAND,
+        "recruitment",
+        {
+            "candidate_name": "identity",
+            "candidate_email": "identity",
+            "cc_emails": "identity",
+            "answers": "statutory_identifier",
+            "files": "documents",
+            "token_hash": "account_security",
+        },
+        secondary_principal=THIRD,
+    ),
     "background_checks": _p(
         CAND,
         "background_check",

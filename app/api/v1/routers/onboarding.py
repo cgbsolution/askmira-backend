@@ -12,12 +12,23 @@ from __future__ import annotations
 
 import uuid
 from typing import Annotated
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Path, Query, Request, Response, UploadFile, status
 
 from app.core import permissions
 from app.core.deps import CurrentUser, DbSession, require_roles
 from app.models.onboarding import OnboardingPlanStatus
+from app.schemas.joining_form import (
+    JoiningPrefill,
+    JoiningRequestDetail,
+    JoiningRequestRead,
+    JoiningSend,
+    JoiningSent,
+    JoiningTarget,
+    JoiningTemplateRead,
+    JoiningTemplateWrite,
+)
 from app.schemas.onboarding import (
     JoinerCreate,
     JoinerCreated,
@@ -38,7 +49,7 @@ from app.schemas.onboarding import (
     TemplateUpdate,
 )
 from app.services import uploads
-from app.services.onboarding import joiners, linked_hires
+from app.services.onboarding import joiners, joining_forms, linked_hires
 from app.services.onboarding import service as onboarding
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -50,6 +61,200 @@ HR_ONLY = [Depends(require_roles(*permissions.HR_ROLES))]
 async def hired_in_the_interview_tool(user: CurrentUser, session: DbSession) -> dict:
     """Candidates hired in AnytimeHire who are not in the directory yet, to add as joiners."""
     return await linked_hires.list_hires(session, user)
+
+
+@router.get("/linked-candidates", dependencies=HR_ONLY)
+async def candidates_in_the_interview_tool(
+    user: CurrentUser,
+    session: DbSession,
+    q: Annotated[str, Query(max_length=100)] = "",
+) -> dict:
+    """AnytimeHire candidates by Candidate ID, name or email, to fill the Add employee form."""
+    return await linked_hires.search_candidates(session, user, q)
+
+
+# ── Joining forms (HR) ──────────────────────────────────────────────────────
+# Templates first: "/joining-forms/templates" must not be read as a form's id.
+
+
+def _inline(name: str) -> str:
+    """A download header that survives any file name the joiner's computer gave."""
+    plain = "".join(ch for ch in name if 32 <= ord(ch) < 127 and ch not in '"\\') or "document"
+    return f"inline; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}"
+
+
+@router.get(
+    "/joining-forms/templates", response_model=list[JoiningTemplateRead], dependencies=HR_ONLY
+)
+async def list_joining_templates(
+    user: CurrentUser,
+    session: DbSession,
+    include_inactive: bool = Query(default=False),
+) -> list[JoiningTemplateRead]:
+    """Every joining form; the first look installs the standard one."""
+    rows = await joining_forms.list_templates(session, user, include_inactive=include_inactive)
+    await session.commit()
+    return [JoiningTemplateRead(**row) for row in rows]
+
+
+@router.get("/joining-forms/targets", response_model=list[JoiningTarget], dependencies=HR_ONLY)
+async def joining_targets() -> list[JoiningTarget]:
+    """The parts of the employee record a joining form's answers can fill."""
+    return [JoiningTarget(**row) for row in joining_forms.targets()]
+
+
+@router.post(
+    "/joining-forms/templates",
+    response_model=JoiningTemplateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=HR_ONLY,
+)
+async def create_joining_template(
+    payload: JoiningTemplateWrite, user: CurrentUser, session: DbSession, request: Request
+) -> JoiningTemplateRead:
+    row = await joining_forms.save_template(session, user, payload, request=request)
+    await session.commit()
+    return JoiningTemplateRead(**await joining_forms.get_template(session, user, row.id))
+
+
+@router.get(
+    "/joining-forms/templates/{template_id}",
+    response_model=JoiningTemplateRead,
+    dependencies=HR_ONLY,
+)
+async def get_joining_template(
+    template_id: uuid.UUID, user: CurrentUser, session: DbSession
+) -> JoiningTemplateRead:
+    return JoiningTemplateRead(**await joining_forms.get_template(session, user, template_id))
+
+
+@router.put(
+    "/joining-forms/templates/{template_id}",
+    response_model=JoiningTemplateRead,
+    dependencies=HR_ONLY,
+)
+async def update_joining_template(
+    template_id: uuid.UUID,
+    payload: JoiningTemplateWrite,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> JoiningTemplateRead:
+    """Forms already sent keep the fields they were sent with."""
+    await joining_forms.save_template(
+        session, user, payload, template_id=template_id, request=request
+    )
+    await session.commit()
+    return JoiningTemplateRead(**await joining_forms.get_template(session, user, template_id))
+
+
+@router.get("/joining-forms", response_model=list[JoiningRequestRead], dependencies=HR_ONLY)
+async def list_joining_forms(user: CurrentUser, session: DbSession) -> list[JoiningRequestRead]:
+    return [JoiningRequestRead(**row) for row in await joining_forms.list_requests(session, user)]
+
+
+async def _sent(session, user, row, token: str) -> JoiningSent:
+    emailed = await joining_forms.email_invite(session, row, token)
+    read = await joining_forms.read_one(session, user, row)
+    return JoiningSent(**read, emailed=emailed, link=joining_forms.link_for(token))
+
+
+@router.post(
+    "/joining-forms",
+    response_model=JoiningSent,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=HR_ONLY,
+)
+async def send_joining_form(
+    payload: JoiningSend, user: CurrentUser, session: DbSession, request: Request
+) -> JoiningSent:
+    """Email a joining form's link. The link comes back too, for HR to pass on
+    when no email could go."""
+    row, token = await joining_forms.send(session, user, payload, request=request)
+    await session.commit()
+    return await _sent(session, user, row, token)
+
+
+@router.get(
+    "/joining-forms/{request_id}", response_model=JoiningRequestDetail, dependencies=HR_ONLY
+)
+async def get_joining_form(
+    request_id: uuid.UUID, user: CurrentUser, session: DbSession
+) -> JoiningRequestDetail:
+    """Every answer. The read is audited: it carries bank, PAN and Aadhaar numbers."""
+    detail = await joining_forms.detail(session, user, request_id)
+    await session.commit()
+    return JoiningRequestDetail(**detail)
+
+
+@router.post("/joining-forms/{request_id}/resend", response_model=JoiningSent, dependencies=HR_ONLY)
+async def resend_joining_form(
+    request_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
+) -> JoiningSent:
+    """A new link for fourteen more days; the older email's link stops working."""
+    row, token = await joining_forms.resend(session, user, request_id, request=request)
+    await session.commit()
+    return await _sent(session, user, row, token)
+
+
+@router.post(
+    "/joining-forms/{request_id}/cancel",
+    response_model=JoiningRequestRead,
+    dependencies=HR_ONLY,
+)
+async def cancel_joining_form(
+    request_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
+) -> JoiningRequestRead:
+    row = await joining_forms.cancel(session, user, request_id, request=request)
+    await session.commit()
+    return JoiningRequestRead(**await joining_forms.read_one(session, user, row))
+
+
+@router.delete(
+    "/joining-forms/{request_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+    dependencies=HR_ONLY,
+)
+async def delete_joining_form(
+    request_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
+) -> None:
+    """The form and its answers. Documents already in a joiner's vault stay."""
+    keys = await joining_forms.delete(session, user, request_id, request=request)
+    await session.commit()
+    await joining_forms.remove_files(keys)
+
+
+@router.get(
+    "/joining-forms/{request_id}/prefill", response_model=JoiningPrefill, dependencies=HR_ONLY
+)
+async def joining_form_prefill(
+    request_id: uuid.UUID, user: CurrentUser, session: DbSession
+) -> JoiningPrefill:
+    """What the Add employee form starts with from a form sent back."""
+    return JoiningPrefill(**await joining_forms.prefill(session, user, request_id))
+
+
+@router.get("/joining-forms/{request_id}/files/{field_key}/{index}", dependencies=HR_ONLY)
+async def joining_form_file(
+    request_id: uuid.UUID,
+    field_key: Annotated[str, Path(max_length=60)],
+    index: Annotated[int, Path(ge=0, le=100)],
+    user: CurrentUser,
+    session: DbSession,
+) -> Response:
+    name, mime, data = await joining_forms.file_download(
+        session, user, request_id, field_key, index
+    )
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "Content-Disposition": _inline(name),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 async def _task_read(session, user, task_id: uuid.UUID) -> TaskRead:

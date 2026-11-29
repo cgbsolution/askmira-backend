@@ -37,6 +37,7 @@ SECRET = "interview-secret-0123456789abcdef012345678"
 class FakeHire:
     def __init__(self) -> None:
         self.hires: list[dict[str, Any]] = []
+        self.candidates: list[dict[str, Any]] = []
         self.asked: list[dict[str, Any]] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -53,6 +54,12 @@ class FakeHire:
         if body.get("kind") == "hires":
             assert body["actor"]["role"] == "admin"
             return httpx.Response(200, json={"kind": "hires", "total": len(self.hires), "hires": self.hires})
+        if body.get("kind") == "candidate_lookup":
+            assert body["actor"]["role"] == "admin"
+            found = self.candidates
+            return httpx.Response(
+                200, json={"kind": "candidate_lookup", "total": len(found), "candidates": found}
+            )
         return httpx.Response(200, json={"created": 0, "updated": 0, "deactivated": 0})
 
 
@@ -142,4 +149,42 @@ async def test_only_hr_and_only_with_anytimehire_linked(session, tenant, hire) -
     await _link(session, tenant, "interview", None)
     with pytest.raises(HTTPException) as refused:
         await linked_hires.list_hires(session, staff)
+    assert refused.value.status_code == 403
+
+
+async def test_hr_finds_a_candidate_by_id_to_fill_the_form(session, tenant, legal_entity, hire) -> None:
+    admin = await as_caller(
+        session, await make_person(session, tenant, role=UserRole.ADMIN, name="Asha Admin")
+    )
+    staff = await as_caller(
+        session, await make_person(session, tenant, role=UserRole.EMPLOYEE, name="Eve Emp")
+    )
+    existing = await make_person(session, tenant, role=UserRole.EMPLOYEE, name="Already Here")
+    session.add(Department(tenant_id=tenant.id, name="Sales West", code="SW"))
+    await session.commit()
+
+    # Not linked: nothing is asked.
+    assert (await linked_hires.search_candidates(session, admin, "CAND-00042"))["linked"] is False
+    assert hire.asked == []
+
+    await _link(session, tenant, "interview", None)
+    hire.candidates = [
+        {**_hire("Priya Nair", "Priya@Example.test"), "candidate_id": "CAND-00042", "status": "Applied"},
+        {**_hire("Already Here", existing.email), "candidate_id": "CAND-00007", "status": "Hired"},
+    ]
+    # Too short to search: nothing is asked.
+    assert (await linked_hires.search_candidates(session, admin, " c "))["candidates"] == []
+    assert hire.asked == []
+
+    answer = await linked_hires.search_candidates(session, admin, "cand-42")
+    assert hire.asked[-1]["kind"] == "candidate_lookup"
+    assert hire.asked[-1]["params"] == {"query": "cand-42", "limit": 20}
+    priya, known = answer["candidates"]
+    assert (priya["candidate_id"], priya["first_name"], priya["last_name"]) == ("CAND-00042", "Priya", "Nair")
+    assert priya["email"] == "priya@example.test" and priya["in_directory"] is False
+    assert priya["department_id"] is not None, "matched to this workspace's department by name"
+    assert known["in_directory"] is True, "someone already here is flagged, not hidden"
+
+    with pytest.raises(HTTPException) as refused:
+        await linked_hires.search_candidates(session, staff, "priya")
     assert refused.value.status_code == 403

@@ -159,6 +159,14 @@ class JoinerCreate(BaseModel):
     #: Admins only: a login linked to the record, at the work email.
     create_login: bool = False
     send_welcome_email: bool = True
+    #: Their work week (weekly offs, alternate Saturdays) from the joining date.
+    #: Null: the company's work week.
+    shift_id: uuid.UUID | None = None
+    #: A joining form they sent back: its answers fill the rest of the record
+    #: and its documents go to their vault.
+    joining_request_id: uuid.UUID | None = None
+    #: Their AnytimeHire Candidate ID (CAND-00042), kept on the record for HR.
+    candidate_code: str | None = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9\-]+$")
 
     @model_validator(mode="after")
     def _buddy_needs_checklist(self) -> JoinerCreate:
@@ -177,6 +185,10 @@ class JoinerCreated(BaseModel):
     checklist_name: str | None
     #: Null when no login was asked for. Carries the one-time password.
     login: ManagedUserCreated | None
+    #: The work week given, when one was chosen.
+    shift_name: str | None = None
+    #: What a joining form filled in, in words ("Addresses", "Not copied: …").
+    copied_from_form: list[str] = Field(default_factory=list)
 
 
 class PlanCancel(BaseModel):

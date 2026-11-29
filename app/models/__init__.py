@@ -411,6 +411,11 @@ from app.models.jobboard import (
     JobPosting,
     PostingStatus,
 )
+from app.models.joining_form import (
+    JoiningFormRequest,
+    JoiningFormStatus,
+    JoiningFormTemplate,
+)
 from app.models.kiosk import EmployeeBadge, KioskPin
 from app.models.learning import AssignmentStatus, Course, CourseAssignment, CourseKind
 from app.models.leave import (
@@ -968,6 +973,9 @@ __all__ = [
     "JobBoard",
     "JobBoardAccount",
     "JobPosting",
+    "JoiningFormRequest",
+    "JoiningFormStatus",
+    "JoiningFormTemplate",
     "JuryScore",
     "KioskPin",
     "LeaveBalance",

@@ -147,7 +147,11 @@ def portal_url() -> str:
     return settings.WEB_APP_URL or (settings.CORS_ORIGINS[0] if settings.CORS_ORIGINS else "")
 
 
-Audience = Literal["employee", "candidate", "admin", "letter"]
+#: `joiner`: someone sent a joining form, before they have a login.
+#: `joining_copy`: someone copied on the answers a joiner sent.
+Audience = Literal["employee", "candidate", "admin", "letter", "joiner", "joining_copy"]
+#: Audiences with no login of their own: no "open AskMiraa" button.
+_NO_PORTAL: frozenset[str] = frozenset({"candidate", "letter", "joiner", "joining_copy"})
 
 
 def _reason(audience: Audience, company: str) -> str:
@@ -155,6 +159,10 @@ def _reason(audience: Audience, company: str) -> str:
         return f"You are receiving this because you applied for a role at {company}."
     if audience == "letter":
         return f"You are receiving this because {company} issued you a letter."
+    if audience == "joiner":
+        return f"You are receiving this because you are joining {company}."
+    if audience == "joining_copy":
+        return f"You are receiving this because {company} copied you on a new joiner's form."
     if audience == "admin":
         return f"You are receiving this because you manage {company}'s AskMiraa workspace."
     return (
@@ -179,7 +187,7 @@ async def compose(
     brand = await brand_for(session, tenant_id, override)
     # A candidate has no login, nor does a letter's recipient emailed directly:
     # the portal is no use to them.
-    button = with_button and audience not in ("candidate", "letter")
+    button = with_button and audience not in _NO_PORTAL
     return render_email(
         brand,
         subject=subject,

@@ -51,6 +51,7 @@ from app.api.v1.routers import (
     hiring,
     integrations_hub,
     interviews,
+    joining_links,
     learning,
     leave,
     letter_links,
@@ -196,3 +197,4 @@ api_router.include_router(calendar_feed.router)
 api_router.include_router(public_workspaces.router)
 api_router.include_router(email_actions.router)
 api_router.include_router(letter_links.router)
+api_router.include_router(joining_links.router)
