@@ -38,6 +38,10 @@ class FakeHire:
     def __init__(self) -> None:
         self.hires: list[dict[str, Any]] = []
         self.candidates: list[dict[str, Any]] = []
+        #: The plain `candidates` list (name and job, no contact details).
+        self.listed: list[dict[str, Any]] = []
+        #: An AnytimeHire from before Candidate IDs: no `candidate_lookup`.
+        self.older = False
         self.asked: list[dict[str, Any]] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -54,7 +58,19 @@ class FakeHire:
         if body.get("kind") == "hires":
             assert body["actor"]["role"] == "admin"
             return httpx.Response(200, json={"kind": "hires", "total": len(self.hires), "hires": self.hires})
+        if body.get("kind") == "candidates":
+            # By name or job title, as AnytimeHire searches this list.
+            wanted = str(body["params"].get("query") or "").lower()
+            listed = [
+                c for c in self.listed if wanted in c["name"].lower() or wanted in c["job"].lower()
+            ]
+            return httpx.Response(
+                200, json={"kind": "candidates", "total": len(listed), "candidates": listed}
+            )
         if body.get("kind") == "candidate_lookup":
+            if self.older:
+                # As AnytimeHire answered before it had Candidate IDs.
+                return httpx.Response(422, json={"detail": "Unknown query."})
             assert body["actor"]["role"] == "admin"
             found = self.candidates
             return httpx.Response(
@@ -188,3 +204,43 @@ async def test_hr_finds_a_candidate_by_id_to_fill_the_form(session, tenant, lega
     with pytest.raises(HTTPException) as refused:
         await linked_hires.search_candidates(session, staff, "priya")
     assert refused.value.status_code == 403
+
+
+async def test_an_older_anytimehire_is_still_searched_by_name_or_email(
+    session, tenant, legal_entity, hire
+) -> None:
+    """Live AnytimeHire answered "Unknown query." until it had Candidate IDs: the box
+    must still find people, from its hires (with contact details) and its candidate
+    list (name and job only), and say why there are no IDs."""
+    admin = await as_caller(
+        session, await make_person(session, tenant, role=UserRole.ADMIN, name="Asha Admin")
+    )
+    await _link(session, tenant, "interview", None)
+    hire.older = True
+    priya = _hire("Priya Nair", "priya@example.test", job_ref="job-1")
+    hire.hires = [priya, _hire("Kiran Rao", "kiran@example.test")]
+    hire.listed = [
+        # Priya again (same name and job): listed once, with her contact details.
+        {"name": "Priya Nair", "job": "Account Executive", "status": "Hired", "job_ref": "job-1"},
+        {"name": "Priyanka Shah", "job": "Designer", "status": "Applied", "job_ref": "job-2"},
+    ]
+
+    answer = await linked_hires.search_candidates(session, admin, "priya")
+    assert [a["kind"] for a in hire.asked[-3:]] == ["candidate_lookup", "hires", "candidates"]
+    assert "error" not in answer or not answer.get("error")
+    assert answer["notice"] == linked_hires.OLDER_TOOL_NOTICE
+    names = [c["name"] for c in answer["candidates"]]
+    assert names == ["Priya Nair", "Priyanka Shah"], "Kiran does not match; Priya is not repeated"
+    first, other = answer["candidates"]
+    assert first["email"] == "priya@example.test" and first["phone"] and first["candidate_id"] is None
+    assert first["status"] == "Hired"
+    assert other["email"] == "" and other["phone"] is None and other["in_directory"] is False
+
+    by_email = await linked_hires.search_candidates(session, admin, "KIRAN@example")
+    assert [c["name"] for c in by_email["candidates"]] == ["Kiran Rao"]
+
+    # A real refusal is still shown as one, not hidden behind the fallback.
+    hire.older = False
+    hire.candidates = []
+    found = await linked_hires.search_candidates(session, admin, "priya")
+    assert found["candidates"] == [] and found["notice"] is None

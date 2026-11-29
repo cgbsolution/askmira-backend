@@ -24,6 +24,7 @@ from app.models.employee import Employee
 from app.models.org import Department, Location
 from app.models.tenant import Tenant
 from app.models.user import User
+from app.services.products import client as product_client
 from app.services.products import data as products
 from app.services.products.catalogue import PRODUCTS
 
@@ -135,12 +136,20 @@ async def search_candidates(session: AsyncSession, user: User, query: str) -> di
         return {"linked": False, "brand": BRAND, "candidates": []}
     if len(term) < 2:
         return {"linked": True, "brand": BRAND, "candidates": []}
+    notice = None
     try:
         answer = await products.ask(
             session, user, PRODUCT, "candidate_lookup", {"query": term, "limit": 20}
         )
+        found_list = list(answer.get("candidates") or [])
     except products.ProductUnavailableError as exc:
-        return {"linked": True, "brand": BRAND, "candidates": [], "error": str(exc)}
+        if not _before_candidate_ids(exc):
+            return {"linked": True, "brand": BRAND, "candidates": [], "error": str(exc)}
+        try:
+            found_list = await _search_older_tool(session, user, term)
+        except products.ProductUnavailableError as older:
+            return {"linked": True, "brand": BRAND, "candidates": [], "error": str(older)}
+        notice = OLDER_TOOL_NOTICE
 
     known = await _known_emails(session, user)
     departments = {
@@ -160,7 +169,7 @@ async def search_candidates(session: AsyncSession, user: User, query: str) -> di
         if name
     }
     out = []
-    for found in answer.get("candidates") or []:
+    for found in found_list:
         if not isinstance(found, dict):
             continue
         email = str(found.get("email") or "").strip().lower()
@@ -185,4 +194,64 @@ async def search_candidates(session: AsyncSession, user: User, query: str) -> di
                 "in_directory": bool(email) and email in known,
             }
         )
-    return {"linked": True, "brand": BRAND, "candidates": out}
+    return {"linked": True, "brand": BRAND, "candidates": out, "notice": notice}
+
+
+OLDER_TOOL_NOTICE = (
+    "Candidate IDs show here once AnytimeHire is updated. Until then, search by name "
+    "(or by email, for candidates marked Hired)."
+)
+
+
+def _before_candidate_ids(exc: products.ProductUnavailableError) -> bool:
+    """AnytimeHire answered, but runs a version without the Candidate ID lookup."""
+    cause = exc.__cause__
+    return (
+        exc.status == 422
+        and isinstance(cause, product_client.ProductError)
+        and "unknown query" in (cause.detail or "").lower()
+    )
+
+
+async def _search_older_tool(session: AsyncSession, user: User, term: str) -> list[dict[str, Any]]:
+    """What an AnytimeHire from before Candidate IDs can answer for the same search.
+
+    Its hires (HR only) carry contact details, so they are matched here by name or
+    email; its candidate list finds anyone else by name or job, without contact
+    details. The hires' answer decides: when it fails, so does the search.
+    """
+    needle = term.lower()
+    hires = await products.ask(session, user, PRODUCT, "hires", {"limit": 200})
+    found: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for hire in hires.get("hires") or []:
+        if not isinstance(hire, dict):
+            continue
+        name = str(hire.get("name") or "")
+        email = str(hire.get("email") or "")
+        seen.add((name.strip().lower(), str(hire.get("job_ref") or "")))
+        if needle in name.lower() or needle in email.lower():
+            found.append({**hire, "status": hire.get("status") or "Hired", "candidate_id": None})
+    try:
+        others = await products.ask(
+            session, user, PRODUCT, "candidates", {"query": term, "limit": 20}
+        )
+    except products.ProductUnavailableError:
+        others = {}
+    for other in others.get("candidates") or []:
+        if not isinstance(other, dict):
+            continue
+        name = str(other.get("name") or "").strip()
+        if not name or (name.lower(), str(other.get("job_ref") or "")) in seen:
+            continue
+        found.append(
+            {
+                "ref": "",
+                "candidate_id": other.get("candidate_id"),
+                "name": name,
+                "job": other.get("job"),
+                "status": other.get("status"),
+                "applied_at": other.get("applied_at"),
+            }
+        )
+    return found[:20]
