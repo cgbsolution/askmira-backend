@@ -297,6 +297,8 @@ async def preview_take_home(
         structure_id=structure.id,
         ctc_annual=resolved.ctc_annual,
         effective_from=effective_from or date.today(),
+        # Given, not loaded: the salary is in no session to load it with.
+        structure=structure,
     )
     materialise(salary, resolved, user.tenant_id)
     return await take_home(session, user, employee, salary, salary.effective_from)
