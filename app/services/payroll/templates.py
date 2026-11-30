@@ -32,6 +32,8 @@ from app.core.deps import tenant_scoped
 from app.models.audit import AuditAction
 from app.models.offer import Offer
 from app.models.payroll import (
+    PAID_WHEN_EARNED_CODES,
+    STATUTORY_OVERRIDE_CODES,
     CalculationType,
     ComponentType,
     EmployeeSalary,
@@ -1005,6 +1007,82 @@ def template_breakdown(
             )
     resolved.sort(key=lambda c: (c.display_order, c.code))
     return SalaryBreakdown(ctc_annual=_money(ctc_annual), components=resolved)
+
+
+@dataclass(frozen=True)
+class EmployerPfInCtc:
+    """The employer PF a salary's CTC holds, a month."""
+
+    monthly: Decimal
+    #: When the structure's rule is a percentage of PF wages: that percentage,
+    #: and the wages it is taken on (up to the rule's ceiling).
+    percent: Decimal | None = None
+    wages: Decimal | None = None
+
+
+def employer_pf_in_ctc(salary: EmployeeSalary, payroll_pf: Decimal) -> EmployerPfInCtc | None:
+    """The employer PF the salary's structure keeps inside the CTC, for display.
+
+    It holds the admin and EDLI charges on top of the contribution payroll works
+    out (`payroll_pf`), so a CTC's rows only add up with this figure. It is never
+    what is contributed: the PF return takes the employer's share from payroll,
+    and these charges are not part of it.
+
+    None when payroll's own figure is the one to show: a typed employer PF, a
+    structure that keeps none, one that keeps no more than payroll contributes
+    (PF on actual wages, say), or a salary with no room for it inside its CTC
+    (typed by hand, or split before the structure was changed).
+    """
+    structure = salary.structure
+    if structure is None or structure.template is None or payroll_pf <= 0:
+        return None
+    if any(c.component_code == "PF_ER_MANUAL" for c in salary.components):
+        return None
+    rows = _employer_rows(structure.template)
+    rule = next((row.rule for row in rows if row.key == ct.EMPLOYER_PF), None)
+    if rule is None:
+        return None
+
+    values: dict[str, Decimal] = {}
+    sums = {base: Decimal(0) for base in ct.AGGREGATES}
+    inside = Decimal(0)
+    for component in salary.components:
+        if component.component_code in STATUTORY_OVERRIDE_CODES:
+            continue
+        amount = Decimal(str(component.monthly_amount))
+        if component.part_of_ctc:
+            inside += amount
+        if component.component_code in PAID_WHEN_EARNED_CODES:
+            continue
+        values[component.component_code] = amount
+        if ComponentType(component.component_type) is ComponentType.EARNING:
+            sums[ct.GROSS] += amount
+        if component.counts_toward_pf:
+            sums[ct.PF_WAGES] += amount
+        if component.counts_toward_esi:
+            sums[ct.ESI_WAGES] += amount
+
+    ctc_monthly = Decimal(str(salary.ctc_annual)) / _MONTHS
+    amounts = ct.employer_amounts(
+        rows,
+        ctc_monthly=ctc_monthly,
+        values=values,
+        sums=sums,
+        precision=0 if structure.rounding_precision == 0 else 2,
+    )
+    monthly = amounts[ct.EMPLOYER_PF]
+    # A rupee's slack: amounts typed by hand are rounded one by one.
+    fits = inside + sum(amounts.values(), Decimal(0)) <= ctc_monthly + 1
+    if monthly <= payroll_pf or not fits:
+        return None
+    if rule.method is not ct.Method.PERCENT or rule.of != ct.PF_WAGES:
+        return EmployerPfInCtc(monthly)
+    wages = sums[ct.PF_WAGES]
+    return EmployerPfInCtc(
+        monthly,
+        percent=rule.value,
+        wages=wages if rule.ceiling is None else min(wages, rule.ceiling),
+    )
 
 
 def is_template(structure: SalaryStructure) -> bool:

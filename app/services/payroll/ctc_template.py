@@ -64,6 +64,7 @@ __all__ = [
     "TemplateError",
     "calculate",
     "describe",
+    "employer_amounts",
     "parse_rule",
     "rule_json",
     "validate",
@@ -605,6 +606,32 @@ def _evaluate(
     if amount < 0:
         amount = ZERO
     return amount.quantize(quantum, rounding=_ROUNDING[rule.rounding]), True, None
+
+
+def employer_amounts(
+    employer: Sequence[EmployerRow],
+    *,
+    ctc_monthly: Decimal,
+    values: Mapping[str, Decimal],
+    sums: Mapping[str, Decimal],
+    precision: int,
+) -> dict[str, Decimal]:
+    """What the employer rows come to a month on amounts already settled.
+
+    `calculate` splits a CTC; this reads a salary whose lines are known (and
+    may have been changed by hand since the split).
+    """
+    return {
+        row.key: _evaluate(
+            row.rule,
+            ctc=ctc_monthly,
+            values=values,
+            sums=sums,
+            quantum=_quantum(precision),
+            names={},
+        )[0]
+        for row in employer
+    }
 
 
 def calculate(
