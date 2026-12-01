@@ -62,13 +62,18 @@ def _unprocessable(detail: str) -> HTTPException:
 
 
 def _may_decide(user: User, claim: CompOffRequest) -> bool:
+    """The claim's approver — or whoever they delegated to — or HR. Never the claimant.
+
+    Delegations count once the caller has run `core._load_acting`.
+    """
     if claim.status is not CompOffStatus.PENDING:
         return False
     if user.employee_id is not None and user.employee_id == claim.employee_id:
         return False
     if permissions.is_hr(user):
         return True
-    return claim.approver_user_id is not None and claim.approver_user_id == user.id
+    acting = getattr(user, "acting_for_ids", None) or {user.id}
+    return claim.approver_user_id is not None and claim.approver_user_id in acting
 
 
 def _may_cancel(user: User, claim: CompOffRequest) -> bool:
@@ -206,6 +211,7 @@ async def list_claims(
     session: AsyncSession, user: User, *, employee_id: uuid.UUID | None, mine_only: bool
 ) -> list[CompOffRead]:
     """Your own claims, your reporting line's, or everybody's for HR. Newest first."""
+    await core._load_acting(session, user)
     stmt = tenant_scoped(
         select(CompOffRequest, Employee).join(Employee, Employee.id == CompOffRequest.employee_id),
         CompOffRequest,
@@ -241,7 +247,14 @@ async def list_claims(
 
 
 async def approvals(session: AsyncSession, user: User) -> list[CompOffRead]:
-    """Pending claims the caller can decide now, oldest first. Never their own."""
+    """Pending claims waiting on the caller, oldest first. Never their own.
+
+    Like leave: the line manager's (or their delegate's), and HR's only when
+    nobody else can take them — see `rules.whose_turn`.
+    """
+    from app.services.approvals import rules
+
+    await core._load_acting(session, user)
     stmt = tenant_scoped(
         select(CompOffRequest, Employee)
         .join(Employee, Employee.id == CompOffRequest.employee_id)
@@ -250,13 +263,14 @@ async def approvals(session: AsyncSession, user: User) -> list[CompOffRead]:
         user,
     )
     if not permissions.is_hr(user):
-        stmt = stmt.where(CompOffRequest.approver_user_id == user.id)
+        stmt = stmt.where(CompOffRequest.approver_user_id.in_(user.acting_for_ids))
     if user.employee_id is not None:
         stmt = stmt.where(CompOffRequest.employee_id != user.employee_id)
     rows = (await session.execute(stmt.order_by(CompOffRequest.created_at))).all()
+    is_theirs = await rules.whose_turn(session, user, [c.approver_user_id for c, _ in rows])
     result = []
     for claim, emp in rows:
-        if _may_decide(user, claim):
+        if _may_decide(user, claim) and is_theirs(claim.approver_user_id):
             label = await qualifying_label(session, user, emp, claim.worked_date)
             result.append(_read(claim, emp, user, label))
     from app.services.dpdp.gates import strip_hidden_photos
@@ -308,6 +322,7 @@ async def decide(
         raise _conflict(f"This claim is already {claim.status.value}.")
     if user.employee_id is not None and user.employee_id == claim.employee_id:
         raise permissions.forbidden("You cannot decide your own comp-off claim.")
+    await core._load_acting(session, user)
     if not _may_decide(user, claim):
         raise permissions.forbidden(
             "This claim is waiting on somebody else. Only its approver or HR can decide it."

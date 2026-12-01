@@ -220,11 +220,72 @@ async def test_a_colleague_who_is_not_the_approver_cannot_decide(
     assert await leave_service.approvals_inbox(session, org["ravi"]) == []
 
 
-async def test_hr_can_decide_any_pending_request_as_the_escalation_path(
+async def test_a_request_waits_on_its_manager_not_on_every_admin(
+    session: AsyncSession, org, tenant: Tenant, legal_entity: LegalEntity, location: Location
+) -> None:
+    _, sub_admin = await _person(
+        session,
+        tenant,
+        legal_entity,
+        location,
+        code="SUB1",
+        name="Hari Ops",
+        role=UserRole.SUB_ADMIN,
+    )
+    meeras = await leave_service.apply(session, org["meera"], _payload(org))
+    # Ravi's manager happens to be an admin: his request is theirs as his manager.
+    ravis = await leave_service.apply(session, org["ravi"], _payload(org))
+
+    async def waiting_on(user: User) -> list:
+        return [r.id for r in await leave_service.approvals_inbox(session, user)]
+
+    assert await waiting_on(org["boss"]) == [meeras.id]
+    assert await waiting_on(org["hr"]) == [ravis.id]
+    assert await waiting_on(sub_admin) == []
+    # HR still finds every request, on the Requests tab.
+    listed, _ = await leave_service.list_requests(
+        session, sub_admin, employee_id=None, request_status=None, page=1, page_size=50
+    )
+    assert {r.id for r in listed} == {meeras.id, ravis.id}
+
+
+async def test_a_skip_level_admin_is_not_shown_the_request(session: AsyncSession, org) -> None:
+    boss_emp = await session.get(Employee, org["boss"].employee_id)
+    assert boss_emp is not None
+    boss_emp.manager_id = org["hr"].employee_id
+    await session.commit()
+    created = await leave_service.apply(session, org["meera"], _payload(org))
+    assert await leave_service.approvals_inbox(session, org["hr"]) == []
+    inbox = await leave_service.approvals_inbox(session, org["boss"])
+    assert [r.id for r in inbox] == [created.id]
+
+
+@pytest.mark.parametrize("gone", ["exited", "login_off"])
+async def test_hr_is_shown_a_request_whose_manager_can_no_longer_decide(
+    session: AsyncSession, org, gone: str
+) -> None:
+    created = await leave_service.apply(session, org["meera"], _payload(org))
+    assert await leave_service.approvals_inbox(session, org["hr"]) == []
+
+    if gone == "exited":
+        boss_emp = await session.get(Employee, org["boss"].employee_id)
+        assert boss_emp is not None
+        boss_emp.status = EmploymentStatus.EXITED
+    else:
+        org["boss"].is_active = False
+    await session.commit()
+
+    inbox = await leave_service.approvals_inbox(session, org["hr"])
+    assert [r.id for r in inbox] == [created.id]
+    decided = await leave_service.decide(session, org["hr"], created.id, approve=True, note=None)
+    assert decided.status is LeaveRequestStatus.APPROVED
+
+
+async def test_hr_may_still_decide_a_request_that_is_not_in_their_inbox(
     session: AsyncSession, org
 ) -> None:
     created = await leave_service.apply(session, org["meera"], _payload(org))
-    assert created.id in [r.id for r in await leave_service.approvals_inbox(session, org["hr"])]
+    assert await leave_service.approvals_inbox(session, org["hr"]) == []
     decided = await leave_service.decide(
         session, org["hr"], created.id, approve=False, note="Quarter close"
     )

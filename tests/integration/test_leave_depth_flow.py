@@ -196,6 +196,60 @@ async def test_approving_past_leave_recomputes_attendance_and_cancelling_reverts
     assert attendance.status is not AttendanceStatus.ON_LEAVE
 
 
+async def test_a_comp_off_claim_falls_to_a_stand_in_and_to_hr_when_the_manager_leaves(
+    session: AsyncSession, org, tenant: Tenant, legal_entity: LegalEntity, location: Location
+) -> None:
+    from app.services.approvals import rules
+    from app.services.approvals import service as approvals
+
+    _, deputy = await _person(
+        session,
+        tenant,
+        legal_entity,
+        location,
+        code="DEP1",
+        name="Deepa Deputy",
+        role=UserRole.EMPLOYEE,
+    )
+    await leave_service.create_type(
+        session, org["hr"], LeaveTypeCreate(name="Comp Off", code="CO", is_comp_off=True)
+    )
+    claim = await comp_off.create(
+        session,
+        org["meera"],
+        CompOffCreate(worked_date=_saturday_before(TODAY), reason="Release weekend"),
+    )
+    assert await comp_off.approvals(session, deputy) == []
+    with pytest.raises(HTTPException) as refused:
+        await comp_off.decide(session, deputy, claim.id, approve=True, note=None)
+    assert refused.value.status_code == 403
+
+    # The manager hands over their approvals, to somebody with no reports.
+    await rules.create_delegation(
+        session,
+        org["boss"],
+        to_user_id=deputy.id,
+        starts_on=TODAY - timedelta(days=1),
+        ends_on=TODAY + timedelta(days=7),
+        reason="On leave",
+    )
+    await session.commit()
+    assert [c.id for c in await comp_off.approvals(session, deputy)] == [claim.id]
+    inbox = await approvals.inbox(session, deputy)
+    assert [str(i.id) for i in inbox.items if i.source == "leave_comp_off"] == [str(claim.id)]
+    assert await comp_off.approvals(session, org["hr"]) == []
+
+    # The manager leaves before anybody decides: HR is shown it too.
+    boss_emp = await session.get(Employee, org["boss"].employee_id)
+    assert boss_emp is not None
+    boss_emp.status = EmploymentStatus.EXITED
+    await session.commit()
+    assert [c.id for c in await comp_off.approvals(session, org["hr"])] == [claim.id]
+
+    decided = await comp_off.decide(session, deputy, claim.id, approve=True, note=None)
+    assert decided.decided_by_name == "Deepa Deputy"
+
+
 async def test_comp_off_is_credited_on_approval_and_can_then_be_taken(
     session: AsyncSession, org, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -228,6 +282,8 @@ async def test_comp_off_is_credited_on_approval_and_can_then_be_taken(
     assert claim.approver_name == "Vikram Shah"
     assert claim.worked_day_label == "Weekly off"
     assert [c.id for c in await comp_off.approvals(session, org["boss"])] == [claim.id]
+    # The manager's to decide, so no admin is asked.
+    assert await comp_off.approvals(session, org["hr"]) == []
 
     with pytest.raises(HTTPException) as own:
         await comp_off.decide(session, org["meera"], claim.id, approve=True, note=None)

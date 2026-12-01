@@ -194,6 +194,51 @@ async def test_a_delegate_decides_while_the_approver_is_away(session, chain_org)
     assert exc.value.status_code == 403, "only HR hands over somebody else's approvals"
 
 
+async def test_an_admin_sees_a_managers_leave_only_while_standing_in_for_them(
+    session, chain_org
+) -> None:
+    hr, boss = chain_org["hr"], chain_org["boss"]
+    created = await leave_service.apply(session, chain_org["meera"], _payload(chain_org))
+    assert await leave_service.approvals_inbox(session, hr) == []
+
+    today = datetime.now(UTC).date()
+    handed_over = await rules.create_delegation(
+        session,
+        hr,
+        from_user_id=boss.id,
+        to_user_id=hr.id,
+        starts_on=today,
+        ends_on=today + timedelta(days=7),
+        reason="Manager on leave",
+    )
+    await session.commit()
+    assert [r.id for r in await leave_service.approvals_inbox(session, hr)] == [created.id]
+
+    await rules.cancel_delegation(session, hr, uuid.UUID(handed_over["id"]))
+    await session.commit()
+    assert await leave_service.approvals_inbox(session, hr) == []
+
+
+async def test_an_hr_step_in_a_rule_reaches_hr_only_at_its_turn(session, chain_org) -> None:
+    hr, boss = chain_org["hr"], chain_org["boss"]
+    await rules.create_rule(
+        session,
+        hr,
+        {
+            "process": "leave",
+            "name": "Manager, then HR",
+            "steps": [{"kind": "line_manager"}, {"kind": "hr"}],
+        },
+    )
+    await session.commit()
+    created = await leave_service.apply(session, chain_org["meera"], _payload(chain_org))
+    assert await leave_service.approvals_inbox(session, hr) == []
+
+    await leave_service.decide(session, boss, created.id, approve=True, note=None)
+    assert [r.id for r in await leave_service.approvals_inbox(session, hr)] == [created.id]
+    assert await leave_service.approvals_inbox(session, boss) == []
+
+
 async def test_a_large_claim_needs_a_named_approver_before_finance(session, chain_org) -> None:
     hr, boss, finance = chain_org["hr"], chain_org["boss"], chain_org["finance"]
     await rules.create_rule(

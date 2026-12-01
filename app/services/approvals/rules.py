@@ -22,20 +22,21 @@ level: to the approver's own manager, or to HR. The sweep runs hourly.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException, Request
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import permissions
 from app.core.deps import tenant_scoped
 from app.models.approval_rules import ApprovalDelegation, ApprovalProcess, ApprovalRule
 from app.models.audit import AuditAction
-from app.models.employee import Employee
+from app.models.employee import Employee, EmploymentStatus
 from app.models.user import User
 from app.services import audit
 
@@ -59,6 +60,7 @@ __all__ = [
     "next_recipients",
     "resolve_steps",
     "update_rule",
+    "whose_turn",
 ]
 
 STEP_KINDS = ("line_manager", "skip_level", "user", "hr")
@@ -359,6 +361,56 @@ def waiting_on(chain: list[dict[str, Any]], acting: set[str]) -> bool:
 
     index = engine.current_step(chain)
     return index is not None and chain[index].get("approver_user_id") in acting
+
+
+async def _logins_who_can_act(
+    session: AsyncSession, user: User, user_ids: set[uuid.UUID]
+) -> set[uuid.UUID]:
+    """The logins among `user_ids` that are active and whose person still works here."""
+    if not user_ids:
+        return set()
+    stmt = tenant_scoped(
+        select(User.id)
+        .outerjoin(Employee, Employee.id == User.employee_id)
+        .where(
+            User.id.in_(user_ids),
+            User.is_active.is_(True),
+            # A login with no employee record (an owner, an adviser) can be named too.
+            or_(
+                User.employee_id.is_(None),
+                and_(
+                    Employee.deleted_at.is_(None),
+                    Employee.status.not_in((EmploymentStatus.EXITED, EmploymentStatus.PRE_JOINING)),
+                ),
+            ),
+        ),
+        User,
+        user,
+    )
+    return set((await session.scalars(stmt)).all())
+
+
+async def whose_turn(
+    session: AsyncSession, user: User, approvers: Iterable[uuid.UUID | None]
+) -> Callable[[uuid.UUID | None], bool]:
+    """A test of whether a request waiting on a given approver is this person's to decide.
+
+    What an inbox lists, which is narrower than who may decide: the named
+    approver, or whoever they delegated to. Being HR is not enough. HR gets only
+    what nobody else can take: a step with no named approver (there was no
+    manager), or one whose approver has since left or cannot sign in.
+
+    `approvers` are all the approvers about to be asked about, None for an HR step.
+    """
+    acting = await acting_for(session, user)
+    hr = permissions.is_hr(user)
+    named = {a for a in approvers if a is not None}
+    can_act = await _logins_who_can_act(session, user, named - acting) if hr else set()
+
+    def is_theirs(approver: uuid.UUID | None) -> bool:
+        return approver in acting or (hr and approver not in can_act)
+
+    return is_theirs
 
 
 # ── Delegation ──────────────────────────────────────────────────────────────

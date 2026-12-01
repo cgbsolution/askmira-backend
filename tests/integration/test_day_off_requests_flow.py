@@ -136,6 +136,11 @@ async def test_a_holiday_or_week_off_request_needs_no_balance_and_marks_the_day(
         requests[kind] = await leave_service.apply(session, hr_user, payload)
         assert requests[kind].total_days == 1
 
+    # No balance in the inbox either: a 0 there greyed out Approve.
+    inbox = {r.id: r for r in await leave_service.approvals_inbox(session, hr_user)}
+    for created in requests.values():
+        assert inbox[created.id].balance is None and inbox[created.id].can_decide
+
     for kind in ("holiday", "week_off"):
         decided = await leave_service.decide(
             session, hr_user, requests[kind].id, approve=True, note=None

@@ -1440,12 +1440,15 @@ async def document(
 
 
 async def approvals_inbox(session: AsyncSession, user: User) -> list[LeaveRequestRead]:
-    """Pending requests the caller can decide right now, oldest first.
+    """Pending requests waiting on the caller, oldest first.
 
-    For a manager, the steps that name them. For HR, every pending request in
-    the company except their own — HR is the fallback approver and the
-    escalation path when a manager is away.
+    Leave is the line manager's call (or whoever the approval rules name), not
+    every admin's: a request is listed for the approver of its current step and
+    whoever they delegated to. HR is listed only those nobody else can take —
+    see `rules.whose_turn`. Never the caller's own.
     """
+    from app.services.approvals import rules
+
     stmt = tenant_scoped(
         select(LeaveRequest, Employee, LeaveType)
         .join(Employee, Employee.id == LeaveRequest.employee_id)
@@ -1473,6 +1476,10 @@ async def approvals_inbox(session: AsyncSession, user: User) -> list[LeaveReques
         for leave, emp, lt in (await session.execute(stmt.order_by(LeaveRequest.created_at))).all()
         if _may_decide(user, leave)
     ]
+    is_theirs = await rules.whose_turn(
+        session, user, [rules.chain_first_named(leave.approval_chain) for leave, _, _ in rows]
+    )
+    rows = [row for row in rows if is_theirs(rules.chain_first_named(row[0].approval_chain))]
     today = local_today()
     todays = await todays_for(session, user, [emp for _, emp, _ in rows])
     # Somebody deciding a request wants to know whether the person has the
@@ -1499,8 +1506,11 @@ async def _request_balance(
     today: date,
 ) -> RequestBalanceRead | None:
     """The requester's balance of the type asked for, the figure `decide`
-    checks an approval against. Every type has one, unpaid leave included:
-    a request with too little behind it cannot be approved."""
+    checks an approval against. Every leave type has one, unpaid leave included:
+    a request with too little behind it cannot be approved. A Holiday or Week
+    off request has none: showing one as 0 made it look impossible to approve."""
+    if leave_type.marks_day_as is not None:
+        return None
     balance, projected = await live_balance(
         session, user, employee, leave_type, leave.start_date.year, today, until=leave.start_date
     )

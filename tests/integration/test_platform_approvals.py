@@ -85,10 +85,11 @@ async def test_an_employee_has_nothing_to_decide(session, org):
     inbox = await approvals.inbox(session, org["report"])
     assert inbox.total == 0
     # Sources an employee cannot decide are not even listed. Anybody can be named
-    # on an approval chain (leave, corrections, timesheets, lifecycle), own an
-    # exit clearance item or be asked for 360 feedback.
+    # on an approval chain (leave, corrections, timesheets, lifecycle), stand in
+    # for a manager, own an exit clearance item or be asked for 360 feedback.
     assert {s.key for s in inbox.sources} <= {
         "leave",
+        "leave_comp_off",
         "attendance_regularisation",
         "timesheet",
         "lifecycle_event",

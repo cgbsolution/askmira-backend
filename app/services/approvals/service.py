@@ -638,16 +638,15 @@ class Source:
 #: Each role set is the gate on that module's decide endpoint.
 SOURCES: tuple[Source, ...] = (
     Source("leave", "Time off", "/time", EVERYONE, _leave, module="leave"),
-    # Comp-off approvers are line managers or HR; the Time page lists them for
-    # anyone named.
+    # Open to everyone, like leave: a claim waits on its approver or whoever
+    # they delegated to, who need be neither a manager nor HR.
     Source(
         "leave_comp_off",
         "Comp-off claims",
         "/time",
-        permissions.HR_ROLES,
+        EVERYONE,
         comp_off_service.approval_items,
         module="leave",
-        line_managers=True,
     ),
     # A rule may name anybody as an approver, so these are open to everyone
     # and each queue shows only what is waiting on the caller.
