@@ -46,9 +46,11 @@ from app.models.audit import AuditAction
 from app.models.custom_tables import CustomTableDefinition, CustomTableRow
 from app.models.disbursement import EmployeeBankAccount
 from app.models.employee import CustomFieldDefinition, Employee, EmployeeProfile
+from app.models.employee_insurance import EmployeeInsuranceCard, InsuranceCardKind
 from app.models.org import Department, LegalEntity, Location
 from app.models.timesheets import Project
 from app.models.user import User, UserRole
+from app.schemas.employee_insurance import CARD_KIND_LABELS
 from app.services import audit
 from app.services.employee import filter_directory
 
@@ -234,6 +236,7 @@ class _Person:
     aadhaar: str | None = None
     account: dict[str, Any] = field(default_factory=dict)
     login: tuple[UserRole, bool] | None = None
+    cards: list[dict[str, Any]] = field(default_factory=list)
     tables: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
 
@@ -545,6 +548,24 @@ _STANDARD: tuple[_Section, ...] = (
             _ListField("address", "Address", _text("address")),
             _ListField("city", "City", _text("city")),
             _ListField("country", "Country", _text("country")),
+            _ListField("remarks", "Remarks", _text("remarks")),
+        ),
+    ),
+    _Section(
+        "insurance",
+        "Insurance cards",
+        entry="Insurance card",
+        items=lambda p: p.cards,
+        fields=(
+            _ListField("kind", "Type", _text("kind")),
+            _ListField("insurer", "Insurer", _text("insurer")),
+            _ListField("policy_number", "Policy number", _text("policy_number")),
+            _ListField("card_number", "Card number", _text("card_number")),
+            _ListField("member_name", "Covers", _text("member_name")),
+            _ListField("sum_insured", "Sum insured", lambda i: _number(i.get("sum_insured"))),
+            _ListField("valid_from", "Valid from", lambda i: _day(i.get("valid_from"))),
+            _ListField("valid_until", "Valid until", lambda i: _day(i.get("valid_until"))),
+            _ListField("file", "Card attached", lambda i: _yes_no(i.get("file"))),
             _ListField("remarks", "Remarks", _text("remarks")),
         ),
     ),
@@ -914,6 +935,37 @@ async def _people(
                 "hiring_snapshot": profile.hiring_snapshot or {},
             }
 
+    if "insurance" in needed:
+        cards = (
+            await session.scalars(
+                tenant_scoped(
+                    select(EmployeeInsuranceCard)
+                    .where(EmployeeInsuranceCard.employee_id.in_(ids))
+                    .order_by(EmployeeInsuranceCard.created_at, EmployeeInsuranceCard.id),
+                    EmployeeInsuranceCard,
+                    user,
+                )
+            )
+        ).all()
+        for card in cards:
+            person = by_id[card.employee_id]
+            is_esic = card.kind == InsuranceCardKind.ESIC.value
+            person.cards.append(
+                {
+                    "kind": CARD_KIND_LABELS[InsuranceCardKind(card.kind)],
+                    "insurer": card.insurer,
+                    "policy_number": card.policy_number,
+                    # An ESIC card's number is the ESIC number on the record.
+                    "card_number": person.employee.esi_number if is_esic else card.card_number,
+                    "member_name": card.member_name or person.employee.full_name,
+                    "sum_insured": card.sum_insured,
+                    "valid_from": card.valid_from,
+                    "valid_until": card.valid_until,
+                    "file": card.file_key is not None,
+                    "remarks": card.remarks,
+                }
+            )
+
     if "bank" in needed:
         accounts = (
             await session.scalars(
@@ -1042,6 +1094,12 @@ _TEXT_KEYS = frozenset(
 )
 
 
+#: The same, for a list's fields (a second phone, a second insurance card).
+_LIST_TEXT_KEYS = frozenset(
+    {"phone", "alternate_phone", "landline", "policy_number", "card_number"}
+)
+
+
 def _plan(sections: list[_Section], wanted: set[str], people: list[_Person]) -> _Plan:
     plan = _Plan()
     for section in sections:
@@ -1060,7 +1118,7 @@ def _plan(sections: list[_Section], wanted: set[str], people: list[_Person]) -> 
         most = max((len(section.items(p)) for p in people), default=0)
         for index in range(max(1, most)):
             for list_field in chosen:
-                if list_field.key in {"phone", "alternate_phone", "landline"}:
+                if list_field.key in _LIST_TEXT_KEYS:
                     plan.text_columns.add(len(plan.headers))
                 plan.headers.append(f"{section.entry} {index + 1} - {list_field.label}")
 

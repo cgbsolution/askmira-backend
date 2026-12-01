@@ -162,6 +162,9 @@ class Entity:
     #: Filters every query of this entity carries, as (field key, operator,
     #: value): a cancelled payroll run is not payroll. They only ever narrow.
     always: tuple[tuple[str, str, Any], ...] = ()
+    #: The same, for admins and sub-admins only: a request still waiting on
+    #: somebody's manager is not theirs to see (`approvals.waiting`).
+    always_for_hr: tuple[tuple[str, str, Any], ...] = ()
     #: The date a trend of this entity runs along, unless asked otherwise.
     default_date: str | None = None
     #: The field whose distinct count is the number of people in a group.
@@ -661,7 +664,8 @@ _LEAVE = Entity(
     display_name="Leave requests",
     base_table="leave_requests",
     employee_column="employee_id",
-    description="One row per leave request.",
+    description="One row per leave request. Admins and sub-admins: decided ones only.",
+    always_for_hr=(("leave_status", "not_equals", "pending"),),
     fields=tuple(
         [
             *_employee_dimensions(
@@ -1730,7 +1734,9 @@ _REGULARISATION = Entity(
     display_name="Attendance corrections",
     base_table="attendance_regularisations",
     employee_column="employee_id",
-    description="One row per request to correct a day's attendance (missed punch, on duty, ...).",
+    description="One row per request to correct a day's attendance (missed punch, on duty, "
+    "...). Admins and sub-admins: decided ones only.",
+    always_for_hr=(("correction_status", "not_equals", "pending"),),
     default_date="corrected_date",
     people_field="headcount",
     fields=(
@@ -1986,7 +1992,7 @@ def validate_catalogue() -> list[str]:
             if f.month_from is not None and f.data_type is not DataType.DATE:
                 problems.append(f"{key}.{f.key} is built from a year and month but is not a date.")
         keys = {f.key for f in ent.fields}
-        for field_key, _op, _value in ent.always:
+        for field_key, _op, _value in (*ent.always, *ent.always_for_hr):
             if field_key not in keys:
                 problems.append(f"{key} filters on '{field_key}', which it does not have.")
         if ent.default_date and ent.default_date not in keys:

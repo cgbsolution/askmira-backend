@@ -73,6 +73,12 @@ ENDPOINTS: dict[str, str] = {
     "GET /employees/{employee_id}/profile": (
         "permissions: the person themselves and HR; identifiers in full for both."
     ),
+    "GET /employees/{employee_id}/insurance-cards": (
+        "permissions: the person's own insurance cards, or HR; not their manager."
+    ),
+    "GET /employees/{employee_id}/insurance-cards/{card_id}/file": (
+        "permissions: the card's own person, or HR; audited, and any other card is a 404."
+    ),
     "GET /employees/{employee_id}/change-requests": (
         "permissions: the person's own requests, or HR."
     ),

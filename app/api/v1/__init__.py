@@ -35,6 +35,7 @@ from app.api.v1.routers import (
     documents,
     dpdp,
     email_actions,
+    employee_insurance,
     employees,
     esop,
     ewa,
@@ -107,6 +108,7 @@ api_router = APIRouter()
 api_router.include_router(auth.router)
 api_router.include_router(dashboard.router)
 api_router.include_router(employees.router)
+api_router.include_router(employee_insurance.router)
 api_router.include_router(org.router)
 api_router.include_router(leave.router, dependencies=_module("leave"))
 api_router.include_router(overtime.router, dependencies=_module("leave"))

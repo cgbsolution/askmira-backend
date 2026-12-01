@@ -59,6 +59,7 @@ __all__ = [
     "may_decide",
     "next_recipients",
     "resolve_steps",
+    "unreachable",
     "update_rule",
     "whose_turn",
 ]
@@ -133,6 +134,11 @@ def matches(rule: ApprovalRule, facts: Facts) -> bool:
 async def _login_of(
     session: AsyncSession, user: User, employee_id: uuid.UUID | None
 ) -> tuple[Employee | None, User | None]:
+    """Somebody's record and active login, wherever in the workspace they work.
+
+    Past a sub-admin's department scope on purpose: an approver outside it is
+    still the approver, and must not look like nobody.
+    """
     if employee_id is None:
         return None, None
     employee = await session.scalar(
@@ -140,7 +146,7 @@ async def _login_of(
             select(Employee).where(Employee.id == employee_id, Employee.deleted_at.is_(None)),
             Employee,
             user,
-        )
+        ).execution_options(hr_scope_bypass=True)
     )
     if employee is None:
         return None, None
@@ -149,7 +155,7 @@ async def _login_of(
             select(User).where(User.employee_id == employee.id, User.is_active.is_(True)),
             User,
             user,
-        )
+        ).execution_options(hr_scope_bypass=True)
     )
     return employee, login
 
@@ -211,7 +217,7 @@ async def resolve_steps(
                     ),
                     User,
                     user,
-                )
+                ).execution_options(hr_scope_bypass=True)
             )
             if named is not None:
                 step = ResolvedStep("user", named.id, named.employee_id, named.full_name, escalate)
@@ -366,7 +372,11 @@ def waiting_on(chain: list[dict[str, Any]], acting: set[str]) -> bool:
 async def _logins_who_can_act(
     session: AsyncSession, user: User, user_ids: set[uuid.UUID]
 ) -> set[uuid.UUID]:
-    """The logins among `user_ids` that are active and whose person still works here."""
+    """The logins among `user_ids` that are active and whose person still works here.
+
+    Asked of the whole workspace, whatever departments the caller covers: a
+    manager in another department can still act, and their requests are theirs.
+    """
     if not user_ids:
         return set()
     stmt = tenant_scoped(
@@ -386,8 +396,16 @@ async def _logins_who_can_act(
         ),
         User,
         user,
-    )
+    ).execution_options(hr_scope_bypass=True)
     return set((await session.scalars(stmt)).all())
+
+
+async def unreachable(
+    session: AsyncSession, user: User, approvers: Iterable[uuid.UUID | None]
+) -> set[uuid.UUID]:
+    """The named approvers among these who have left or cannot sign in."""
+    named = {a for a in approvers if a is not None}
+    return named - await _logins_who_can_act(session, user, named)
 
 
 async def whose_turn(
@@ -395,10 +413,13 @@ async def whose_turn(
 ) -> Callable[[uuid.UUID | None], bool]:
     """A test of whether a request waiting on a given approver is this person's to decide.
 
-    What an inbox lists, which is narrower than who may decide: the named
-    approver, or whoever they delegated to. Being HR is not enough. HR gets only
-    what nobody else can take: a step with no named approver (there was no
-    manager), or one whose approver has since left or cannot sign in.
+    The named approver, or whoever they delegated to. Being HR is not enough.
+    HR gets only what nobody else can take: a step with no named approver (there
+    was no manager), or one whose approver has since left or cannot sign in.
+
+    For leave, comp-off and attendance corrections this is who may decide and,
+    for HR, what may be seen (`approvals.waiting`). Other processes list by it
+    but let HR stand in (`may_decide`).
 
     `approvers` are all the approvers about to be asked about, None for an HR step.
     """

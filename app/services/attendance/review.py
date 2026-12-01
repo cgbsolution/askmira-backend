@@ -301,6 +301,10 @@ async def my_period(
         employee_id, {}
     )
 
+    from app.services.approvals import waiting
+
+    # Leave still waiting is the approver's, not HR's to see on the calendar.
+    hidden_leave = await waiting.hidden_leave(session, user, employee_id=employee_id)
     leave_rows = (
         await session.execute(
             tenant_scoped(
@@ -321,6 +325,8 @@ async def my_period(
     ).all()
     leaves: list[CalendarLeave] = []
     for leave, type_name in leave_rows:
+        if leave.id in hidden_leave:
+            continue
         cursor = max(leave.start_date, start)
         while cursor <= min(leave.end_date, end):
             leaves.append(
@@ -655,11 +661,17 @@ async def list_regularisations(
     employee_id: uuid.UUID,
     status_filter: RegularisationStatus | None = None,
 ) -> list[AttendanceRegularisation]:
+    """One person's requests. HR is shown another's once it is decided, not while it waits."""
+    from app.services.approvals import waiting
+
     stmt = select(AttendanceRegularisation).where(
         AttendanceRegularisation.employee_id == employee_id
     )
     if status_filter is not None:
         stmt = stmt.where(AttendanceRegularisation.status == status_filter)
+    hidden = await waiting.hidden_corrections(session, user, employee_ids=[employee_id])
+    if hidden:
+        stmt = stmt.where(AttendanceRegularisation.id.not_in(hidden))
     stmt = stmt.order_by(
         AttendanceRegularisation.attendance_date.desc(),
         AttendanceRegularisation.created_at.desc(),
@@ -694,10 +706,12 @@ async def _active_locks(session: AsyncSession, user: User) -> list[AttendancePer
 async def pending_regularisations(
     session: AsyncSession, user: User
 ) -> list[RegularisationQueueItem]:
-    """Requests waiting on this person: a reporting line, or all for HR. Never their own."""
-    from app.services.approvals import rules
+    """Requests this person decides, as the approvals inbox lists them. Never their own.
 
-    scope = await _others_in_scope(session, user)
+    Being HR is not enough: see `approvals.waiting`.
+    """
+    from app.services.approvals import waiting
+
     stmt = (
         select(AttendanceRegularisation, Employee)
         .join(Employee, Employee.id == AttendanceRegularisation.employee_id)
@@ -707,17 +721,8 @@ async def pending_regularisations(
     if user.employee_id is not None:
         stmt = stmt.where(AttendanceRegularisation.employee_id != user.employee_id)
     pairs = (await session.execute(tenant_scoped(stmt, AttendanceRegularisation, user))).all()
-    if not permissions.is_hr(user):
-        scope = scope or set()
-        # Not HR: what a chain has put in front of the caller (or someone they
-        # stand in for), and, for requests from before chains, the reporting line.
-        acting = {str(a) for a in await rules.acting_for(session, user)}
-        pairs = [
-            (reg, emp)
-            for reg, emp in pairs
-            if (reg.approval_chain and rules.waiting_on(reg.approval_chain, acting))
-            or (not reg.approval_chain and reg.employee_id in scope)
-        ]
+    theirs = await waiting.corrections_to_decide(session, user, [reg for reg, _ in pairs])
+    pairs = [(reg, emp) for reg, emp in pairs if reg.id in theirs]
     if not pairs:
         return []
 
@@ -805,9 +810,17 @@ async def exceptions_report(
         AttendanceRegularisation.attendance_date >= start,
         AttendanceRegularisation.attendance_date <= end,
     )
+    from app.services.approvals import waiting
+
+    hidden = await waiting.hidden_corrections(session, user, employee_ids=ids)
+    if hidden:
+        pending_stmt = pending_stmt.where(AttendanceRegularisation.id.not_in(hidden))
     pending = set(
         (await session.execute(tenant_scoped(pending_stmt, AttendanceRegularisation, user))).all()
     )
+    # HR is not shown a request waiting on somebody's manager, so for HR the
+    # absence of one means "not shown", never "none raised".
+    none_seen = None if permissions.is_hr(user) else False
 
     out: list[AttendanceException] = []
 
@@ -824,7 +837,7 @@ async def exceptions_report(
                 late_by_minutes=day.late_by_minutes if day is not None else 0,
                 early_by_minutes=day.early_by_minutes if day is not None else 0,
                 detail=detail,
-                has_pending_regularisation=(employee_id, on) in pending,
+                has_pending_regularisation=True if (employee_id, on) in pending else none_seen,
             )
         )
 

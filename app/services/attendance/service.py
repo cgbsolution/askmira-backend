@@ -51,6 +51,7 @@ from app.models.notifications import Channel, DigestMode
 from app.models.org import LegalEntity, Location
 from app.models.tenant import Tenant
 from app.models.user import User, UserRole
+from app.schemas.attendance import RegularisationOutcome
 from app.services import audit
 from app.services.approvals.email_actions import ApprovalRef
 from app.services.attendance.computation import (
@@ -1235,6 +1236,85 @@ async def _employee_name(session: AsyncSession, user: User, employee_id: uuid.UU
     )
 
 
+async def _close_waiting_requests(
+    session: AsyncSession,
+    user: User,
+    *,
+    employee_id: uuid.UUID,
+    attendance_date: date,
+    reason: str,
+    request: Request | None = None,
+) -> None:
+    """Close what is still waiting for a day HR is changing directly.
+
+    HR's change is the decision. Left open, its approver could approve the
+    request later and, as the newer decision, overwrite what HR set. It is
+    closed rather than rejected: nobody turned it down, and it does not count
+    against the person's monthly corrections. They are told, with HR's reason.
+    The caller commits, so the change and the closing stand or fall together.
+    """
+    waiting = (
+        await session.scalars(
+            tenant_scoped(
+                select(AttendanceRegularisation).where(
+                    AttendanceRegularisation.employee_id == employee_id,
+                    AttendanceRegularisation.attendance_date == attendance_date,
+                    AttendanceRegularisation.status == RegularisationStatus.PENDING,
+                ),
+                AttendanceRegularisation,
+                user,
+            )
+        )
+    ).all()
+    if not waiting:
+        return
+    subject = await session.scalar(
+        tenant_scoped(
+            select(User.id).where(User.employee_id == employee_id, User.is_active.is_(True)),
+            User,
+            user,
+        )
+    )
+    for row in waiting:
+        row.status = RegularisationStatus.CANCELLED
+        row.approver_user_id = user.id
+        row.decided_at = datetime.now(UTC)
+        row.decision_note = f"HR changed this day directly: {reason}"
+        await audit.record(
+            session,
+            tenant_id=user.tenant_id,
+            action=AuditAction.UPDATE,
+            entity_type="attendance_regularisation",
+            entity_id=row.id,
+            actor=user,
+            changes={
+                "employee_id": str(employee_id),
+                "attendance_date": attendance_date.isoformat(),
+                "status": {"old": "pending", "new": "cancelled"},
+                "note": row.decision_note,
+            },
+            summary=(
+                f"{KIND_LABELS[row.kind].capitalize()} for {attendance_date} closed: "
+                "HR changed the day directly"
+            ),
+            request=request,
+        )
+        if subject is not None and subject != user.id:
+            await notify(
+                session,
+                tenant_id=user.tenant_id,
+                event_key="attendance.regularisation.decided",
+                recipient_user_ids=[subject],
+                payload={
+                    "kind_label": KIND_LABELS[row.kind],
+                    "attendance_date": attendance_date.strftime("%d %b %Y"),
+                    "decision": "closed",
+                    "note_suffix": f" Note: {row.decision_note}",
+                },
+                commit=False,
+            )
+
+
 async def raise_regularisation(
     session: AsyncSession,
     user: User,
@@ -1258,7 +1338,9 @@ async def raise_regularisation(
     approved by them and the day recomputed. Nobody is asked. Their own day is
     the exception when they have a manager: then it is a request like anyone's,
     and the manager decides (`applies_directly`). A locked period still needs
-    its audited unlock first, because the day it changes has been paid.
+    its audited unlock first, because the day it changes has been paid. A
+    request already waiting for the day does not hold HR up: HR's change closes
+    it (`_close_waiting_requests`). Anybody else withdraws it before asking again.
     """
     direct = await applies_directly(session, user, employee_id)
     today = await local_today(session, user)
@@ -1292,29 +1374,26 @@ async def raise_regularisation(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="The corrected punch-out must be after the corrected punch-in.",
         )
-    duplicate = await session.scalar(
-        tenant_scoped(
-            select(AttendanceRegularisation.id).where(
-                AttendanceRegularisation.employee_id == employee_id,
-                AttendanceRegularisation.attendance_date == attendance_date,
-                AttendanceRegularisation.status == RegularisationStatus.PENDING,
-            ),
-            AttendanceRegularisation,
-            user,
+    if not direct:
+        duplicate = await session.scalar(
+            tenant_scoped(
+                select(AttendanceRegularisation.id).where(
+                    AttendanceRegularisation.employee_id == employee_id,
+                    AttendanceRegularisation.attendance_date == attendance_date,
+                    AttendanceRegularisation.status == RegularisationStatus.PENDING,
+                ),
+                AttendanceRegularisation,
+                user,
+            )
         )
-    )
-    if duplicate is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f"There is already a pending request for {attendance_date}. "
-                + (
-                    "Approve or reject it instead."
-                    if direct
-                    else "Withdraw it first to ask for something different."
-                )
-            ),
-        )
+        if duplicate is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"There is already a pending request for {attendance_date}. "
+                    "Withdraw it first to ask for something different."
+                ),
+            )
     if direct:
         lock = await active_lock_covering(session, user, attendance_date, attendance_date)
         if lock is not None:
@@ -1326,6 +1405,14 @@ async def raise_regularisation(
                     "in it."
                 ),
             )
+        await _close_waiting_requests(
+            session,
+            user,
+            employee_id=employee_id,
+            attendance_date=attendance_date,
+            reason=reason,
+            request=request,
+        )
     elif kind in CORRECTION_KINDS:
         await check_correction_allowance(session, user, employee_id, attendance_date)
 
@@ -1463,7 +1550,9 @@ async def raise_regularisation_range(
     someone's days present, half day or absent: the correction applied at once,
     day by day, exactly as a single-day correction by HR is. Days already
     recorded that way, and days on approved leave, are left as they are; leave
-    is changed by cancelling the leave, not by overwriting the day.
+    is changed by cancelling the leave, not by overwriting the day. A request
+    waiting on a marked day is closed by the mark, even when the day already
+    stands that way; requests on days not marked are never touched.
 
     Week offs and holidays inside the range are left out: nobody needs
     permission to work from home on a Sunday, and nobody is marked present on
@@ -1495,36 +1584,28 @@ async def raise_regularisation_range(
             detail=f"Request at most {MAX_RANGE_DAYS} days at a time.",
         )
     recorded: dict[date, AttendanceStatus] = {}
+    waiting: set[date] = set()
     if marking:
         if end > await local_today(session, user):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Attendance is marked for days that have happened. Pick dates up to today.",
             )
-        pending = (
-            await session.scalars(
-                tenant_scoped(
-                    select(AttendanceRegularisation.attendance_date)
-                    .where(
-                        AttendanceRegularisation.employee_id == employee_id,
-                        AttendanceRegularisation.attendance_date.between(start, end),
-                        AttendanceRegularisation.status == RegularisationStatus.PENDING,
+        waiting = set(
+            (
+                await session.scalars(
+                    tenant_scoped(
+                        select(AttendanceRegularisation.attendance_date).where(
+                            AttendanceRegularisation.employee_id == employee_id,
+                            AttendanceRegularisation.attendance_date.between(start, end),
+                            AttendanceRegularisation.status == RegularisationStatus.PENDING,
+                        ),
+                        AttendanceRegularisation,
+                        user,
                     )
-                    .order_by(AttendanceRegularisation.attendance_date),
-                    AttendanceRegularisation,
-                    user,
                 )
-            )
-        ).all()
-        if pending:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "There are pending requests for "
-                    + ", ".join(f"{day:%d %b}" for day in pending)
-                    + ". Approve or reject them first."
-                ),
-            )
+            ).all()
+        )
         recorded = {
             row.attendance_date: row.status
             for row in (
@@ -1555,7 +1636,10 @@ async def raise_regularisation_range(
     for day in picked if picked is not None else every_day:
         if resolver.resolve(employee_id, day).is_off(day) or day in holidays:
             continue
-        if marking and recorded.get(day) in (requested_status, AttendanceStatus.ON_LEAVE):
+        if marking and recorded.get(day) is AttendanceStatus.ON_LEAVE:
+            continue
+        # Already so, with nothing waiting that could change it afterwards.
+        if marking and recorded.get(day) is requested_status and day not in waiting:
             continue
         created.append(
             await raise_regularisation(
@@ -1626,33 +1710,44 @@ async def decide_regularisation(
     approve: bool,
     note: str | None = None,
     request: Request | None = None,
+    commit: bool = True,
+    deliver: bool = True,
 ) -> AttendanceRegularisation:
     """Approve or reject; an approval recomputes the day in the same transaction.
 
-    Only the person's manager (their reporting line) or HR may decide, and never
-    for themselves. An approval inside a locked payroll period is refused: it
-    would change a paid day, and that needs the audited unlock first.
+    Only its approver may decide, or somebody standing in for them, and never
+    for themselves: the chain's current step, or the direct manager of a request
+    from before chains. HR decides one only where nobody else can; otherwise HR
+    marks the day itself. An approval inside a locked payroll period is refused:
+    it would change a paid day, and that needs the audited unlock first.
+
+    `commit=False` leaves the commit to a caller deciding several, and
+    `deliver=False` queues the notices instead of sending them before returning.
     """
-    from app.services.approvals import rules
+    from app.services.approvals import rules, waiting
     from app.services.leave import engine as chain_engine
 
     regularisation = await _regularisation(session, user, regularisation_id)
     chain = list(regularisation.approval_chain or [])
     if user.employee_id is not None and user.employee_id == regularisation.employee_id:
         raise permissions.forbidden("Somebody else decides your own regularisation.")
-    if not chain:
+    if regularisation.status is RegularisationStatus.PENDING:
+        if regularisation.id not in await waiting.corrections_to_decide(
+            session, user, [regularisation]
+        ):
+            index = chain_engine.current_step(chain)
+            approver = chain[index].get("approver_name") if index is not None else None
+            raise permissions.forbidden(
+                f"This correction is waiting on {approver or 'their manager'}. "
+                "Only they, or somebody standing in for them, can decide it."
+            )
+    elif not chain:
+        # Already decided, which the check below says: only to those who may know.
         await permissions.require_manager_or_hr(
             session,
             user,
             regularisation.employee_id,
-            detail="Only this person's manager or HR can decide their regularisation.",
-        )
-    elif not await rules.may_decide(session, user, chain):
-        index = chain_engine.current_step(chain)
-        raise permissions.forbidden(
-            f"This correction is waiting on "
-            f"{chain[index].get('approver_name') if index is not None else 'another approver'}. "
-            "Only they, somebody standing in for them, or HR can decide it."
+            detail="Only this person's manager can decide their regularisation.",
         )
     if regularisation.status is not RegularisationStatus.PENDING:
         raise HTTPException(
@@ -1680,8 +1775,10 @@ async def decide_regularisation(
             )
 
     if chain:
+        # `hr_may`: whether this caller decides it was settled above, more
+        # strictly than the general rule, which lets HR stand in anywhere.
         chain, outcome = await rules.decide(
-            session, user, chain, approve=approve, note=(note or "").strip() or None
+            session, user, chain, approve=approve, note=(note or "").strip() or None, hr_may=True
         )
         regularisation.approval_chain = chain
         if outcome == "advanced":
@@ -1718,9 +1815,11 @@ async def decide_regularisation(
                     },
                     commit=False,
                     approval=ApprovalRef("attendance_regularisation", regularisation.id),
+                    deliver=deliver,
                 )
-            await session.commit()
-            await session.refresh(regularisation)
+            if commit:
+                await session.commit()
+                await session.refresh(regularisation)
             return regularisation
 
     regularisation.status = (
@@ -1782,11 +1881,85 @@ async def decide_regularisation(
                 ),
             },
             commit=False,
+            deliver=deliver,
         )
 
-    await session.commit()
-    await session.refresh(regularisation)
+    if commit:
+        await session.commit()
+        await session.refresh(regularisation)
     return regularisation
+
+
+async def decide_regularisations(
+    session: AsyncSession,
+    user: User,
+    regularisation_ids: list[uuid.UUID],
+    *,
+    approve: bool,
+    note: str | None = None,
+    request: Request | None = None,
+) -> list[RegularisationOutcome]:
+    """Decide several the same way, each under the rules for deciding one.
+
+    One that cannot be decided (its period is locked, somebody decided it
+    meanwhile, it is the caller's own) is left exactly as it was and reported
+    with the reason; it does not hold up the rest. Each is decided in its own
+    savepoint, so a refusal leaves nothing half-written, and every decision
+    commits together with its audit row and its recomputed day.
+
+    Notices are queued for the delivery job: nobody waits here while a mail
+    relay takes each one in turn.
+    """
+    ids = list(dict.fromkeys(regularisation_ids))
+    # Held until the commit, so a second click (or another approver at the same
+    # moment) waits, then finds these decided instead of deciding them again.
+    # Always in the same order, so two overlapping selections cannot deadlock here.
+    await session.execute(
+        tenant_scoped(
+            select(AttendanceRegularisation.id)
+            .where(AttendanceRegularisation.id.in_(ids))
+            .order_by(AttendanceRegularisation.id)
+            .with_for_update(),
+            AttendanceRegularisation,
+            user,
+        )
+    )
+    outcomes: list[RegularisationOutcome] = []
+    for regularisation_id in ids:
+        try:
+            async with session.begin_nested():
+                decided = await decide_regularisation(
+                    session,
+                    user,
+                    regularisation_id,
+                    approve=approve,
+                    note=note,
+                    request=request,
+                    commit=False,
+                    deliver=False,
+                )
+        except HTTPException as exc:
+            outcomes.append(
+                RegularisationOutcome(
+                    id=regularisation_id, outcome="failed", detail=str(exc.detail)
+                )
+            )
+            continue
+        # Still pending after an approval: a later step of its chain has it now.
+        outcomes.append(
+            RegularisationOutcome(
+                id=regularisation_id,
+                outcome=(
+                    "advanced"
+                    if decided.status is RegularisationStatus.PENDING
+                    else "approved"
+                    if decided.status is RegularisationStatus.APPROVED
+                    else "rejected"
+                ),
+            )
+        )
+    await session.commit()
+    return outcomes
 
 
 # ── Self-service punch rules ────────────────────────────────────────────────

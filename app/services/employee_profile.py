@@ -10,6 +10,8 @@ Three rules live here.
    schema module. HR edits their own record directly, as they edit anyone's:
    a request would only come back to them, and a company with one admin has
    nobody else to decide it. The audit log records every such edit.
+   The ESIC number is HR's alone to fill in (the ESIC & insurance tab): a
+   request to change it is refused.
 2. **An approval applies what was proposed, in the same transaction**, with
    the status change and the audit row — and refuses if the record moved
    since the request was raised, rather than overwriting a correction HR made
@@ -31,7 +33,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request, status
 from pydantic import TypeAdapter
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import permissions
@@ -42,6 +44,7 @@ from app.models.disbursement import EmployeeBankAccount, VerificationMethod
 from app.models.employee import (
     Employee,
     EmployeeProfile,
+    EmploymentStatus,
     ProfileChangeRequest,
     ProfileChangeStatus,
 )
@@ -726,6 +729,39 @@ async def read_profile(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+async def _check_esic_free(
+    session: AsyncSession, user: User, employee: Employee, number: str | None
+) -> None:
+    """Two current people cannot share an ESIC number: the ESIC return lists
+    each number once, so the second person would be left off it.
+
+    Somebody who left and was taken on again has two records and one number,
+    so a record of someone who has left is never in the way.
+    """
+    if not number or employee.status is EmploymentStatus.EXITED:
+        return
+    other = await session.scalar(
+        tenant_scoped(
+            select(Employee)
+            .where(
+                func.btrim(Employee.esi_number) == number,
+                Employee.id != employee.id,
+                Employee.status != EmploymentStatus.EXITED,
+                Employee.is_active.is_(True),
+                Employee.deleted_at.is_(None),
+            )
+            .limit(1),
+            Employee,
+            user,
+        )
+    )
+    if other is not None:
+        raise _conflict(
+            f"{other.full_name} ({other.employee_code}) already has this ESIC number. "
+            "Each person has their own, so check which record is right."
+        )
+
+
 async def write_section(
     session: AsyncSession,
     user: User,
@@ -752,6 +788,8 @@ async def write_section(
 
     employee = await _employee(session, user, employee_id)
     await _validate_extra(session, user, change)
+    if section is ProfileSection.STATUTORY:
+        await _check_esic_free(session, user, employee, change.data.esi_number)
     stored = _stored_form(change, user.tenant_id)
     changes = await _apply(session, user, employee, section, stored, request=request)
 
@@ -878,6 +916,18 @@ async def list_change_requests(
     return await _reads(session, user, list(rows))
 
 
+def _refuse_own_esic(change: Any, employee: Employee) -> None:
+    """The ESIC number is filled in by HR, with the insurance cards: the person
+    sees it and does not ask to change it. Sending back the number already on
+    the record, as a form may, is not a change."""
+    if "esi_number" in change.data.model_fields_set and (
+        (change.data.esi_number or "") != (employee.esi_number or "").strip()
+    ):
+        raise _unprocessable(
+            "Your ESIC number is filled in by HR. Ask HR if it is missing or wrong."
+        )
+
+
 async def create_change_request(
     session: AsyncSession,
     user: User,
@@ -894,6 +944,8 @@ async def create_change_request(
             f"Your {SECTION_LABELS[section]} is yours to edit directly; no request is needed."
         )
     employee = await _employee(session, user, employee_id)
+    if section is ProfileSection.STATUTORY:
+        _refuse_own_esic(change, employee)
 
     open_one = await session.scalar(
         tenant_scoped(

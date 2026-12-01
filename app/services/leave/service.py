@@ -17,7 +17,7 @@ on yesterday, and a leave that "has not started yet" by UTC has started here.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -740,10 +740,10 @@ async def approvers_for(
 
 
 def _may_decide(user: User, leave: LeaveRequest) -> bool:
-    """The approver of the current step — or whoever they delegated to — or HR.
+    """The approver of the current step, or whoever they delegated to.
 
-    Never the person on leave. `acting_for_ids` is loaded by the callers that
-    decide or list (see `_load_acting`); without it, only the caller themselves.
+    Never the person on leave, and not HR: a request is its approver's. HR takes
+    only what nobody else can (see `takes_from`).
     """
     if user.employee_id is not None and user.employee_id == leave.employee_id:
         return False
@@ -752,26 +752,54 @@ def _may_decide(user: User, leave: LeaveRequest) -> bool:
     index = engine.current_step(leave.approval_chain)
     if index is None:
         return False
-    if permissions.is_hr(user):
-        return True
-    acting = getattr(user, "acting_for_ids", None) or {user.id}
     approver = leave.approval_chain[index].get("approver_user_id")
-    return approver is not None and approver in {str(a) for a in acting}
+    return takes_from(user, uuid.UUID(approver) if approver else None)
 
 
-async def _load_acting(session: AsyncSession, user: User) -> None:
-    """Whose approvals this person may take today: theirs, and any delegated to them."""
+def takes_from(user: User, approver: uuid.UUID | None) -> bool:
+    """Whether this caller decides what waits on `approver` (None: an HR step).
+
+    The rule of `rules.whose_turn`, read from what `_load_acting` put on the
+    caller. Before it has run this only ever says no more often: the caller
+    stands in for nobody, and no approver counts as out of reach.
+    """
+    acting = getattr(user, "acting_for_ids", None) or {user.id}
+    stuck = getattr(user, "unreachable_approver_ids", None) or frozenset()
+    return approver in acting or (
+        permissions.is_hr(user) and (approver is None or approver in stuck)
+    )
+
+
+async def _load_acting(
+    session: AsyncSession, user: User, approvers: Iterable[uuid.UUID | None] = ()
+) -> None:
+    """Whose approvals this person may take today: theirs, and any delegated to them.
+
+    For HR, also which of `approvers` can no longer act, whose requests HR takes.
+    """
     from app.services.approvals import rules
 
     user.acting_for_ids = await rules.acting_for(session, user)
+    user.unreachable_approver_ids = (
+        await rules.unreachable(session, user, approvers) if permissions.is_hr(user) else set()
+    )
+
+
+def _current_approver(leave: LeaveRequest) -> uuid.UUID | None:
+    from app.services.approvals import rules
+
+    return rules.chain_first_named(leave.approval_chain)
 
 
 def _may_cancel(user: User, leave: LeaveRequest, today: date) -> bool:
     if leave.status not in OPEN_STATUSES:
         return False
+    own = user.employee_id is not None and user.employee_id == leave.employee_id
     if permissions.is_hr(user):
-        return True
-    if user.employee_id != leave.employee_id:
+        # Approved leave, theirs or anybody's. Somebody else's waiting request
+        # only when it is HR's to decide: cancelling it would decide it.
+        return own or leave.status is LeaveRequestStatus.APPROVED or _may_decide(user, leave)
+    if not own:
         return False
     return leave.status is LeaveRequestStatus.PENDING or leave.start_date > today
 
@@ -1147,10 +1175,11 @@ async def decide(
         raise _conflict(f"This request is already {leave.status.value}.")
     if user.employee_id is not None and user.employee_id == leave.employee_id:
         raise permissions.forbidden("You cannot decide your own leave request.")
-    await _load_acting(session, user)
+    await _load_acting(session, user, [_current_approver(leave)])
     if not _may_decide(user, leave):
         raise permissions.forbidden(
-            "This request is waiting on somebody else. Only its approver or HR can decide it."
+            "This request is waiting on somebody else. Only its approver, or somebody standing "
+            "in for them, can decide it."
         )
     if not approve and not (note and note.strip()):
         raise _unprocessable("Say why when declining, so the person knows what to change.")
@@ -1268,7 +1297,8 @@ async def cancel(
     Pending leave can always be withdrawn by its owner. Approved leave can be
     cancelled by its owner until it starts; after that only HR can, because
     leave that has been taken has already fed attendance and possibly payroll.
-    Whoever was asked to approve it is told.
+    HR does not cancel somebody's waiting request, which is their approver's,
+    unless nobody else can decide it. Whoever was asked to approve it is told.
     """
     leave = await _locked_request(session, user, request_id)
     permissions.require_self_or_hr(
@@ -1278,9 +1308,13 @@ async def cancel(
     today = await today_for(session, user, employee)
     if leave.status not in OPEN_STATUSES:
         raise _conflict(f"This request is already {leave.status.value}.")
+    await _load_acting(session, user, [_current_approver(leave)])
     if not _may_cancel(user, leave, today):
         raise permissions.forbidden(
-            "This leave has already started. Ask HR to cancel it, since attendance may "
+            "This request is waiting for its approver. Only they can decide it, and only the "
+            "person who asked can withdraw it."
+            if leave.status is LeaveRequestStatus.PENDING
+            else "This leave has already started. Ask HR to cancel it, since attendance may "
             "already reflect it."
         )
 
@@ -1363,9 +1397,11 @@ async def list_requests(
     """Your own requests, a manager's reporting line, or everybody's for HR.
 
     Reasons are routinely medical, so the visibility rule is the same one the
-    employee profile uses.
+    employee profile uses. A request still waiting is its approver's: HR is
+    shown it once it is decided, or when nobody else can decide it.
     """
-    await _load_acting(session, user)
+    from app.services.approvals import waiting
+
     stmt = tenant_scoped(
         select(LeaveRequest, Employee, LeaveType)
         .join(Employee, Employee.id == LeaveRequest.employee_id)
@@ -1384,6 +1420,9 @@ async def list_requests(
         stmt = stmt.where(LeaveRequest.employee_id == employee_id)
     if request_status is not None:
         stmt = stmt.where(LeaveRequest.status == request_status)
+    hidden = await waiting.hidden_leave(session, user, employee_id=employee_id)
+    if hidden:
+        stmt = stmt.where(LeaveRequest.id.not_in(hidden))
 
     total = await session.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = (
@@ -1393,6 +1432,7 @@ async def list_requests(
             .limit(page_size)
         )
     ).all()
+    await _load_acting(session, user, [_current_approver(leave) for leave, _, _ in rows])
     today = local_today()
     from app.services.dpdp.gates import strip_hidden_photos
 
@@ -1408,10 +1448,13 @@ async def document(
 ) -> tuple[str, str, bytes]:
     """A request's supporting document: `(filename, mime, bytes)`.
 
-    For the person, whoever can see their requests (reporting line, HR), and
-    anyone the approval chain names. Every download is audited — a medical
-    certificate is exactly the thing somebody later asks "who looked at this".
+    For the person, whoever can see their requests (reporting line; HR once it
+    is decided), and anyone the approval chain names. Every download is audited
+    — a medical certificate is exactly the thing somebody later asks "who looked
+    at this".
     """
+    from app.services.approvals import waiting
+
     leave = await session.scalar(
         tenant_scoped(select(LeaveRequest).where(LeaveRequest.id == request_id), LeaveRequest, user)
     )
@@ -1420,6 +1463,8 @@ async def document(
     visible = await permissions.visible_employee_ids(session, user)
     named = {step.get("approver_user_id") for step in leave.approval_chain}
     if visible is not None and leave.employee_id not in visible and str(user.id) not in named:
+        raise _not_found("Leave request not found")
+    if leave.id in await waiting.hidden_leave(session, user, employee_id=leave.employee_id):
         raise _not_found("Leave request not found")
     if not leave.document_url or not attachments.is_leave_document_key(user, leave.document_url):
         raise _not_found("This request has no document attached.")
@@ -1445,10 +1490,8 @@ async def approvals_inbox(session: AsyncSession, user: User) -> list[LeaveReques
     Leave is the line manager's call (or whoever the approval rules name), not
     every admin's: a request is listed for the approver of its current step and
     whoever they delegated to. HR is listed only those nobody else can take —
-    see `rules.whose_turn`. Never the caller's own.
+    see `takes_from`. Never the caller's own.
     """
-    from app.services.approvals import rules
-
     stmt = tenant_scoped(
         select(LeaveRequest, Employee, LeaveType)
         .join(Employee, Employee.id == LeaveRequest.employee_id)
@@ -1471,15 +1514,9 @@ async def approvals_inbox(session: AsyncSession, user: User) -> list[LeaveReques
         if line:
             clauses.append(LeaveRequest.employee_id.in_(line))
         stmt = stmt.where(or_(*clauses))
-    rows = [
-        (leave, emp, lt)
-        for leave, emp, lt in (await session.execute(stmt.order_by(LeaveRequest.created_at))).all()
-        if _may_decide(user, leave)
-    ]
-    is_theirs = await rules.whose_turn(
-        session, user, [rules.chain_first_named(leave.approval_chain) for leave, _, _ in rows]
-    )
-    rows = [row for row in rows if is_theirs(rules.chain_first_named(row[0].approval_chain))]
+    found = (await session.execute(stmt.order_by(LeaveRequest.created_at))).all()
+    await _load_acting(session, user, [_current_approver(leave) for leave, _, _ in found])
+    rows = [(leave, emp, lt) for leave, emp, lt in found if _may_decide(user, leave)]
     today = local_today()
     todays = await todays_for(session, user, [emp for _, emp, _ in rows])
     # Somebody deciding a request wants to know whether the person has the
@@ -1564,9 +1601,12 @@ async def who_is_out(
     """The team calendar.
 
     Everybody sees who is out on approved leave — that is what lets a team
-    plan. The leave type, and pending requests, are shown only for yourself,
-    your reporting line and HR.
+    plan. The leave type is shown only for yourself, your reporting line and HR.
+    Pending requests are shown only for yourself and your reporting line, and to
+    HR only where nobody else can decide them.
     """
+    from app.services.approvals import waiting
+
     if end < start:
         raise _unprocessable("The end of the range cannot be before its start.")
     if (end - start).days > MAX_CALENDAR_DAYS:
@@ -1593,10 +1633,11 @@ async def who_is_out(
         if not team:
             return []
         stmt = stmt.where(LeaveRequest.employee_id.in_(team))
+    hidden = await waiting.hidden_leave(session, user)
     result: list[WhoIsOutRead] = []
     for leave, emp, lt in (await session.execute(stmt.order_by(LeaveRequest.start_date))).all():
         detailed = visible is None or leave.employee_id in visible
-        if leave.status is LeaveRequestStatus.PENDING and not detailed:
+        if leave.status is LeaveRequestStatus.PENDING and (not detailed or leave.id in hidden):
             continue
         result.append(
             WhoIsOutRead(
@@ -1961,8 +2002,8 @@ async def set_type_active(
         )
         if pending:
             raise _conflict(
-                f"{pending} pending request(s) use {leave_type.name}. Decide them first, so "
-                "nobody is left waiting on a type that no longer exists."
+                f"{pending} pending request(s) use {leave_type.name}. Their approvers need to "
+                "decide them first, so nobody is left waiting on a type that no longer exists."
             )
     leave_type.is_active = active
     if not active:

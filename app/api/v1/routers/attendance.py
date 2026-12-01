@@ -63,8 +63,10 @@ from app.schemas.attendance import (
     PunchRead,
     RecomputeRequest,
     RecomputeResult,
+    RegularisationBulkDecision,
     RegularisationCreate,
     RegularisationDecision,
+    RegularisationOutcome,
     RegularisationQueueItem,
     RegularisationRangeCreate,
     RegularisationRead,
@@ -659,6 +661,28 @@ async def cancel_regularisation(
         session, user, regularisation_id, request=request
     )
     return RegularisationRead.model_validate(record)
+
+
+@router.post("/regularisations/decide", response_model=list[RegularisationOutcome])
+async def decide_regularisations(
+    payload: RegularisationBulkDecision,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> list[RegularisationOutcome]:
+    """Approve or reject several at once, each under the rules for deciding one.
+
+    One that cannot be decided comes back as `failed` with the reason; the rest
+    still go through.
+    """
+    return await attendance_service.decide_regularisations(
+        session,
+        user,
+        payload.regularisation_ids,
+        approve=payload.approve,
+        note=payload.note,
+        request=request,
+    )
 
 
 @router.patch(

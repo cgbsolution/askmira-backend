@@ -24,6 +24,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import permissions
 from app.core.deps import tenant_scoped
 from app.models.attendance import AttendanceRegularisation, Shift
 from app.models.expenses import ExpenseClaim
@@ -120,6 +121,16 @@ async def apply_change(
         await agents.apply_shift_cover(session, user, shift=row, change=change)
         return {"employee_id": None, "date": None}
     previous = {column: _plain(getattr(row, column)) for column in change}
+    if subject_type == "attendance_regularisation" and previous.get("status") == "pending":
+        # Approving the proposal would decide the request, so only whoever may
+        # decide the request may approve it. HR marks the day itself instead.
+        from app.services.approvals import waiting
+
+        if row.id not in await waiting.corrections_to_decide(session, user, [row]):
+            raise permissions.forbidden(
+                "This correction is waiting for the person's manager, and approving the "
+                "proposal would decide it for them. To change the day, mark it directly."
+            )
     if subject_type == "timesheet":
         from app.services import timesheets
 

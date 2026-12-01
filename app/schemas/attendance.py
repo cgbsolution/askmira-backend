@@ -574,6 +574,23 @@ class RegularisationDecision(BaseModel):
         return self
 
 
+class RegularisationBulkDecision(RegularisationDecision):
+    """The same decision, and the same reason, for several requests."""
+
+    #: Each one recomputes a day, so a long list is sent a part at a time.
+    regularisation_ids: list[uuid.UUID] = Field(min_length=1, max_length=50)
+
+
+class RegularisationOutcome(BaseModel):
+    """What became of one request in a bulk decision."""
+
+    id: uuid.UUID
+    #: `advanced`: approved at this step, and now with the next approver.
+    #: `failed`: left exactly as it was, for the reason in `detail`.
+    outcome: Literal["approved", "rejected", "advanced", "failed"]
+    detail: str | None = None
+
+
 class RegularisationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -620,7 +637,8 @@ class AttendanceException(BaseModel):
     late_by_minutes: int = 0
     early_by_minutes: int = 0
     detail: str
-    has_pending_regularisation: bool = False
+    #: None: not shown. A request waiting on somebody's manager is not HR's to see.
+    has_pending_regularisation: bool | None = False
 
 
 class AttendanceExceptionReport(BaseModel):

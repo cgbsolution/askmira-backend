@@ -2,7 +2,8 @@
 
 The admin's correction is the decision: applied at once, audited, the day
 recomputed. A stretch skips week offs, holidays, approved leave and days
-already recorded that way.
+already recorded that way. A request waiting on a marked day is closed, since
+HR has decided the day; requests on other days are left alone.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.attendance import (
     AttendanceDay,
+    AttendancePeriodLock,
     AttendanceRegularisation,
     AttendanceStatus,
     RegularisationKind,
@@ -23,9 +25,10 @@ from app.models.attendance import (
 )
 from app.models.audit import AuditAction, AuditLog
 from app.models.employee import Employee
+from app.models.notifications import Notification
 from app.models.tenant import Tenant
 from app.models.user import User, UserRole
-from app.schemas.attendance import ShiftCreate
+from app.schemas.attendance import RegularisationRangeCreate, ShiftCreate
 from app.services.attendance import service as attendance_service
 from app.services.attendance import setup as attendance_setup
 from tests.integration.conftest import requires_db
@@ -181,11 +184,7 @@ async def test_days_ahead_are_not_marked(session: AsyncSession, hr_user: User, e
     assert refused.value.status_code == 422
 
 
-@pytest.mark.asyncio
-async def test_a_pending_request_is_decided_before_the_range_is_marked(
-    session: AsyncSession, tenant: Tenant, hr_user: User, employee: Employee
-):
-    await _general_shift(session, hr_user)
+async def _own_login(session: AsyncSession, tenant: Tenant, employee: Employee) -> User:
     login = User(
         tenant_id=tenant.id,
         email="anita.pending@acme.test",
@@ -197,36 +196,206 @@ async def test_a_pending_request_is_decided_before_the_range_is_marked(
     )
     session.add(login)
     await session.commit()
-    monday = _past_monday()
-    await attendance_service.raise_regularisation(
+    return login
+
+
+async def _ask(session: AsyncSession, login: User, day) -> AttendanceRegularisation:
+    asked = await attendance_service.raise_regularisation(
         session,
         login,
-        employee_id=employee.id,
-        attendance_date=monday + timedelta(days=3),
+        employee_id=login.employee_id,
+        attendance_date=day,
         requested_status=AttendanceStatus.PRESENT,
         reason="Forgot to punch",
     )
-    with pytest.raises(HTTPException) as refused:
-        await attendance_service.raise_regularisation_range(
+    assert asked.status is RegularisationStatus.PENDING
+    return asked
+
+
+async def _mark(
+    session: AsyncSession,
+    hr_user: User,
+    employee: Employee,
+    days: list,
+    status: AttendanceStatus = AttendanceStatus.PRESENT,
+) -> list[AttendanceRegularisation]:
+    """The calendar's "Select several days", as the portal sends it."""
+    payload = RegularisationRangeCreate(
+        employee_id=employee.id,
+        kind=RegularisationKind.STATUS_CHANGE,
+        dates=days,
+        requested_status=status,
+        reason="Marked by HR",
+    )
+    return await attendance_service.raise_regularisation_range(
+        session,
+        hr_user,
+        employee_id=employee.id,
+        start=payload.start_date,
+        end=payload.end_date,
+        kind=payload.kind,
+        requested_status=payload.requested_status,
+        reason=payload.reason,
+        days=payload.dates,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_request_on_a_day_hr_did_not_pick_neither_blocks_nor_changes(
+    session: AsyncSession, tenant: Tenant, hr_user: User, employee: Employee
+):
+    """Picked Mon, Tue and Fri, with a request waiting on the Wednesday between them."""
+    await _general_shift(session, hr_user)
+    login = await _own_login(session, tenant, employee)
+    monday = _past_monday()
+    wednesday = monday + timedelta(days=2)
+    asked = await _ask(session, login, wednesday)
+
+    picked = [monday, monday + timedelta(days=1), monday + timedelta(days=4)]
+    created = await _mark(session, hr_user, employee, picked)
+
+    assert sorted(row.attendance_date for row in created) == picked
+    for day in picked:
+        assert await _status(session, employee, day) is AttendanceStatus.PRESENT
+    await session.refresh(asked)
+    assert asked.status is RegularisationStatus.PENDING
+    assert await _status(session, employee, wednesday) is not AttendanceStatus.PRESENT
+
+
+@pytest.mark.parametrize("several", [True, False], ids=["several-days", "one-day"])
+@pytest.mark.asyncio
+async def test_hr_marking_a_day_closes_the_request_waiting_on_it(
+    session: AsyncSession,
+    tenant: Tenant,
+    hr_user: User,
+    employee: Employee,
+    several: bool,
+):
+    """HR's mark is the decision: applied, and nobody can approve the request over it."""
+    await _general_shift(session, hr_user)
+    login = await _own_login(session, tenant, employee)
+    thursday = _past_monday() + timedelta(days=3)
+    asked = await _ask(session, login, thursday)
+
+    if several:
+        (marked,) = await _mark(session, hr_user, employee, [thursday], AttendanceStatus.HALF_DAY)
+    else:
+        marked = await attendance_service.raise_regularisation(
             session,
             hr_user,
             employee_id=employee.id,
-            start=monday,
-            end=monday + timedelta(days=4),
-            kind=RegularisationKind.STATUS_CHANGE,
-            requested_status=AttendanceStatus.PRESENT,
-            reason="Marked present by HR",
+            attendance_date=thursday,
+            requested_status=AttendanceStatus.HALF_DAY,
+            reason="Marked by HR",
         )
+
+    assert marked.status is RegularisationStatus.APPROVED
+    assert marked.applied_directly is True
+    assert await _status(session, employee, thursday) is AttendanceStatus.HALF_DAY
+
+    # Closed, not rejected: it says who and why, and gives the correction back.
+    await session.refresh(asked)
+    assert asked.status is RegularisationStatus.CANCELLED
+    assert asked.approver_user_id == hr_user.id
+    assert asked.decided_at is not None
+    assert asked.decision_note == "HR changed this day directly: Marked by HR"
+    assert await attendance_service.corrections_used(session, login, employee.id, thursday) == 0
+
+    # Nobody can approve it afterwards and overwrite what HR decided.
+    with pytest.raises(HTTPException) as refused:
+        await attendance_service.decide_regularisation(session, hr_user, asked.id, approve=True)
     assert refused.value.status_code == 409
-    assert (monday + timedelta(days=3)).strftime("%d %b") in refused.value.detail
-    applied = (
+    assert await _status(session, employee, thursday) is AttendanceStatus.HALF_DAY
+
+    closed = (
         await session.scalars(
-            select(AttendanceRegularisation).where(
-                AttendanceRegularisation.status == RegularisationStatus.APPROVED
+            select(AuditLog).where(
+                AuditLog.entity_type == "attendance_regularisation",
+                AuditLog.entity_id == asked.id,
+                AuditLog.action == AuditAction.UPDATE,
             )
         )
     ).all()
-    assert applied == []
+    assert len(closed) == 1
+    assert closed[0].actor_user_id == hr_user.id
+    told = (
+        await session.scalars(
+            select(Notification).where(
+                Notification.recipient_user_id == login.id,
+                Notification.event_key == "attendance.regularisation.decided",
+            )
+        )
+    ).all()
+    assert told
+    assert all(
+        "closed" in row.rendered_body and "Marked by HR" in row.rendered_body for row in told
+    )
+
+
+@pytest.mark.asyncio
+async def test_marking_a_day_as_it_already_stands_still_settles_its_request(
+    session: AsyncSession, tenant: Tenant, hr_user: User, employee: Employee
+):
+    """HR confirms Absent: the request to make it present must not be left to approve."""
+    await _general_shift(session, hr_user)
+    login = await _own_login(session, tenant, employee)
+    monday = _past_monday()
+    tuesday = monday + timedelta(days=1)
+    await _mark(session, hr_user, employee, [monday, tuesday], AttendanceStatus.ABSENT)
+    asked = await _ask(session, login, tuesday)
+
+    created = await _mark(session, hr_user, employee, [monday, tuesday], AttendanceStatus.ABSENT)
+
+    # Monday, already absent with nothing waiting, is skipped as before.
+    assert [row.attendance_date for row in created] == [tuesday]
+    await session.refresh(asked)
+    assert asked.status is RegularisationStatus.CANCELLED
+    assert await _status(session, employee, tuesday) is AttendanceStatus.ABSENT
+
+
+@pytest.mark.asyncio
+async def test_a_locked_month_refuses_the_mark_and_keeps_the_request(
+    session: AsyncSession, tenant: Tenant, hr_user: User, employee: Employee
+):
+    await _general_shift(session, hr_user)
+    login = await _own_login(session, tenant, employee)
+    monday = _past_monday()
+    asked = await _ask(session, login, monday)
+    session.add(
+        AttendancePeriodLock(
+            tenant_id=tenant.id,
+            period_start=monday,
+            period_end=monday + timedelta(days=6),
+            locked_by_user_id=hr_user.id,
+            locked_at=datetime.now(UTC),
+        )
+    )
+    await session.commit()
+
+    with pytest.raises(HTTPException) as refused:
+        await _mark(session, hr_user, employee, [monday])
+    assert refused.value.status_code == 409
+    assert "locked for payroll" in refused.value.detail
+    await session.rollback()
+    await session.refresh(asked)
+    assert asked.status is RegularisationStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_an_employee_still_withdraws_before_asking_again(
+    session: AsyncSession, tenant: Tenant, hr_user: User, employee: Employee
+):
+    """Only HR's own change settles a waiting request; a second request does not."""
+    await _general_shift(session, hr_user)
+    login = await _own_login(session, tenant, employee)
+    monday = _past_monday()
+    asked = await _ask(session, login, monday)
+    with pytest.raises(HTTPException) as refused:
+        await _ask(session, login, monday)
+    assert refused.value.status_code == 409
+    assert "Withdraw it first" in refused.value.detail
+    await session.refresh(asked)
+    assert asked.status is RegularisationStatus.PENDING
 
 
 @pytest.mark.asyncio

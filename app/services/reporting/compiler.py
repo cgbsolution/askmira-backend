@@ -147,6 +147,10 @@ _ROLE_SCOPE: dict[str, ScopeKind] = {
 }
 
 
+#: Who `Entity.always_for_hr` applies to.
+HR_REPORT_ROLES: frozenset[str] = frozenset({"super_admin", "admin", "sub_admin"})
+
+
 @dataclass(frozen=True, slots=True)
 class Scope:
     """Which rows this requester may see, resolved before compilation."""
@@ -669,10 +673,11 @@ def compile_report(
 
     # The entity's own filters (a cancelled payroll run is not payroll) apply to
     # everybody and only ever narrow, so they are not checked against the role.
+    # Some apply to admins and sub-admins alone, by role and not by scope: a
+    # sub-admin covering some departments is still HR.
+    built_in = (*ent.always, *(ent.always_for_hr if role in HR_REPORT_ROLES else ()))
     try:
-        always = [
-            (ent.field(key), Filter(key, Operator(op), value)) for key, op, value in ent.always
-        ]
+        always = [(ent.field(key), Filter(key, Operator(op), value)) for key, op, value in built_in]
     except (SemanticError, ValueError) as exc:
         raise CompileError(f"{ent.display_name} has a broken built-in filter: {exc}") from exc
 

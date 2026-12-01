@@ -242,11 +242,21 @@ async def test_a_request_waits_on_its_manager_not_on_every_admin(
     assert await waiting_on(org["boss"]) == [meeras.id]
     assert await waiting_on(org["hr"]) == [ravis.id]
     assert await waiting_on(sub_admin) == []
-    # HR still finds every request, on the Requests tab.
-    listed, _ = await leave_service.list_requests(
-        session, sub_admin, employee_id=None, request_status=None, page=1, page_size=50
-    )
-    assert {r.id for r in listed} == {meeras.id, ravis.id}
+
+    # Nor is it listed for HR on the Requests tab while it waits, except the one
+    # waiting on that admin as the manager.
+    async def listed(user: User) -> set:
+        rows, total = await leave_service.list_requests(
+            session, user, employee_id=None, request_status=None, page=1, page_size=50
+        )
+        assert total == len(rows)
+        return {r.id for r in rows}
+
+    assert await listed(sub_admin) == set()
+    assert await listed(org["hr"]) == {ravis.id}
+    # Once decided it is a record, and HR finds it there.
+    await leave_service.decide(session, org["boss"], meeras.id, approve=True, note=None)
+    assert await listed(sub_admin) == {meeras.id}
 
 
 async def test_a_skip_level_admin_is_not_shown_the_request(session: AsyncSession, org) -> None:
@@ -281,15 +291,21 @@ async def test_hr_is_shown_a_request_whose_manager_can_no_longer_decide(
     assert decided.status is LeaveRequestStatus.APPROVED
 
 
-async def test_hr_may_still_decide_a_request_that_is_not_in_their_inbox(
+async def test_hr_may_not_decide_or_cancel_a_request_waiting_on_its_manager(
     session: AsyncSession, org
 ) -> None:
     created = await leave_service.apply(session, org["meera"], _payload(org))
     assert await leave_service.approvals_inbox(session, org["hr"]) == []
-    decided = await leave_service.decide(
-        session, org["hr"], created.id, approve=False, note="Quarter close"
-    )
-    assert decided.status is LeaveRequestStatus.REJECTED
+    for approve in (True, False):
+        with pytest.raises(HTTPException) as refused:
+            await leave_service.decide(
+                session, org["hr"], created.id, approve=approve, note="Quarter close"
+            )
+        assert refused.value.status_code == 403
+    with pytest.raises(HTTPException) as cancelled:
+        await leave_service.cancel(session, org["hr"], created.id)
+    assert cancelled.value.status_code == 403
+    assert [r.id for r in await leave_service.approvals_inbox(session, org["boss"])] == [created.id]
     assert await _ledger(session, org, START.year) is None
 
 

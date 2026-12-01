@@ -62,24 +62,23 @@ def _unprocessable(detail: str) -> HTTPException:
 
 
 def _may_decide(user: User, claim: CompOffRequest) -> bool:
-    """The claim's approver — or whoever they delegated to — or HR. Never the claimant.
+    """The claim's approver, or whoever they delegated to. Never the claimant.
 
-    Delegations count once the caller has run `core._load_acting`.
+    Not HR, except where nobody else can decide it (`core.takes_from`).
     """
     if claim.status is not CompOffStatus.PENDING:
         return False
     if user.employee_id is not None and user.employee_id == claim.employee_id:
         return False
-    if permissions.is_hr(user):
-        return True
-    acting = getattr(user, "acting_for_ids", None) or {user.id}
-    return claim.approver_user_id is not None and claim.approver_user_id in acting
+    return core.takes_from(user, claim.approver_user_id)
 
 
 def _may_cancel(user: User, claim: CompOffRequest) -> bool:
     if claim.status is not CompOffStatus.PENDING:
         return False
-    return permissions.is_hr(user) or user.employee_id == claim.employee_id
+    if user.employee_id is not None and user.employee_id == claim.employee_id:
+        return True
+    return permissions.is_hr(user) and _may_decide(user, claim)
 
 
 def _read(
@@ -210,8 +209,12 @@ async def create(
 async def list_claims(
     session: AsyncSession, user: User, *, employee_id: uuid.UUID | None, mine_only: bool
 ) -> list[CompOffRead]:
-    """Your own claims, your reporting line's, or everybody's for HR. Newest first."""
-    await core._load_acting(session, user)
+    """Your own claims, your reporting line's, or everybody's for HR. Newest first.
+
+    As with leave, a claim still waiting is its approver's, not HR's to see.
+    """
+    from app.services.approvals import waiting
+
     stmt = tenant_scoped(
         select(CompOffRequest, Employee).join(Employee, Employee.id == CompOffRequest.employee_id),
         CompOffRequest,
@@ -228,6 +231,9 @@ async def list_claims(
                 "You can only see comp-off claims for yourself or for people who report to you."
             )
         stmt = stmt.where(CompOffRequest.employee_id == employee_id)
+    hidden = await waiting.hidden_comp_off(session, user, employee_id=employee_id)
+    if hidden:
+        stmt = stmt.where(CompOffRequest.id.not_in(hidden))
     rows = (
         await session.execute(
             stmt.order_by(
@@ -235,6 +241,7 @@ async def list_claims(
             ).limit(200)
         )
     ).all()
+    await core._load_acting(session, user, [claim.approver_user_id for claim, _ in rows])
     from app.services.dpdp.gates import strip_hidden_photos
 
     return await strip_hidden_photos(
@@ -250,10 +257,8 @@ async def approvals(session: AsyncSession, user: User) -> list[CompOffRead]:
     """Pending claims waiting on the caller, oldest first. Never their own.
 
     Like leave: the line manager's (or their delegate's), and HR's only when
-    nobody else can take them — see `rules.whose_turn`.
+    nobody else can take them — see `core.takes_from`.
     """
-    from app.services.approvals import rules
-
     await core._load_acting(session, user)
     stmt = tenant_scoped(
         select(CompOffRequest, Employee)
@@ -267,10 +272,10 @@ async def approvals(session: AsyncSession, user: User) -> list[CompOffRead]:
     if user.employee_id is not None:
         stmt = stmt.where(CompOffRequest.employee_id != user.employee_id)
     rows = (await session.execute(stmt.order_by(CompOffRequest.created_at))).all()
-    is_theirs = await rules.whose_turn(session, user, [c.approver_user_id for c, _ in rows])
+    await core._load_acting(session, user, [claim.approver_user_id for claim, _ in rows])
     result = []
     for claim, emp in rows:
-        if _may_decide(user, claim) and is_theirs(claim.approver_user_id):
+        if _may_decide(user, claim):
             label = await qualifying_label(session, user, emp, claim.worked_date)
             result.append(_read(claim, emp, user, label))
     from app.services.dpdp.gates import strip_hidden_photos
@@ -322,10 +327,11 @@ async def decide(
         raise _conflict(f"This claim is already {claim.status.value}.")
     if user.employee_id is not None and user.employee_id == claim.employee_id:
         raise permissions.forbidden("You cannot decide your own comp-off claim.")
-    await core._load_acting(session, user)
+    await core._load_acting(session, user, [claim.approver_user_id])
     if not _may_decide(user, claim):
         raise permissions.forbidden(
-            "This claim is waiting on somebody else. Only its approver or HR can decide it."
+            "This claim is waiting on somebody else. Only its approver, or somebody standing in "
+            "for them, can decide it."
         )
     if not approve and not (note and note.strip()):
         raise _unprocessable("Say why when declining, so the person knows what to change.")
@@ -410,13 +416,22 @@ async def decide(
 async def cancel(
     session: AsyncSession, user: User, claim_id: uuid.UUID, *, request: Request | None = None
 ) -> CompOffRead:
-    """Withdraw a pending claim. An approved one is already a balance; HR debits it."""
+    """Withdraw a pending claim. An approved one is already a balance; HR debits it.
+
+    The claimant's to withdraw; HR's only where nobody else can decide it.
+    """
     claim = await _locked(session, user, claim_id)
     permissions.require_self_or_hr(
         user, claim.employee_id, detail="You can only withdraw your own comp-off claims."
     )
-    if not _may_cancel(user, claim):
+    if claim.status is not CompOffStatus.PENDING:
         raise _conflict(f"This claim is already {claim.status.value}.")
+    await core._load_acting(session, user, [claim.approver_user_id])
+    if not _may_cancel(user, claim):
+        raise permissions.forbidden(
+            "This claim is waiting for its approver. Only they can decide it, and only the "
+            "person who made it can withdraw it."
+        )
     employee = await core._employee(session, user, claim.employee_id)
     claim.status = CompOffStatus.CANCELLED
     await audit.record(

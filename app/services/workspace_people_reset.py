@@ -66,6 +66,7 @@ WIPE_TABLES: frozenset[str] = frozenset(
         "companion_messages",
         "employee_bank_accounts",
         "employee_documents",
+        "employee_insurance_cards",
         "employee_profiles",
         "employee_salaries",
         "employee_salary_components",

@@ -17,7 +17,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from app.services.reporting.compiler import Definition, Filter, Operator, Selection
+from app.services.reporting.compiler import (
+    HR_REPORT_ROLES,
+    Definition,
+    Filter,
+    Operator,
+    Selection,
+)
 from app.services.reporting.semantic import Sensitivity, entity, may_see
 
 __all__ = ["STARTERS", "StarterReport", "starters_for", "validate_library"]
@@ -529,13 +535,23 @@ STARTERS: tuple[StarterReport, ...] = (
 )
 
 
+#: Reports over requests still waiting, which admins and sub-admins do not see.
+_APPROVERS_ONLY = frozenset({"pending_leave_requests"})
+
+
 def starters_for(role: str) -> list[dict[str, Any]]:
     """The library this role can actually run.
 
     Offering a manager "Salary register" and refusing it when they click is worse
-    than not offering it.
+    than not offering it. So is a report that is always empty: waiting requests
+    are not HR's to see, and a blank one would read as "nothing is waiting".
     """
-    return [s.as_dict() for s in STARTERS if may_see(role, s.required_sensitivity)]
+    return [
+        s.as_dict()
+        for s in STARTERS
+        if may_see(role, s.required_sensitivity)
+        and not (s.key in _APPROVERS_ONLY and role in HR_REPORT_ROLES)
+    ]
 
 
 def validate_library() -> list[str]:

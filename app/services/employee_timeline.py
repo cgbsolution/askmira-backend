@@ -42,6 +42,7 @@ from app.models.loans import LoanAccount
 from app.models.onboarding import OnboardingPlan
 from app.models.payroll import EmployeeSalary
 from app.models.user import User
+from app.services.approvals import waiting
 from app.services.documents.indian_numbers import format_inr
 
 __all__ = ["MANAGER_MODULES", "MODULES", "timeline"]
@@ -137,6 +138,10 @@ async def timeline(
             }
         )
 
+    # A request still waiting is its approver's: HR's timeline shows it once decided.
+    hidden = await waiting.hidden_leave(session, user, employee_id=employee_id)
+    hidden |= await waiting.hidden_corrections(session, user, employee_ids=[employee_id])
+
     if "leave" in wanted:
         for leave, leave_type in await _rows(
             session,
@@ -148,6 +153,8 @@ async def timeline(
                 user,
             ),
         ):
+            if leave.id in hidden:
+                continue
             span = (
                 f"{leave.start_date:%d %b %Y}"
                 if leave.start_date == leave.end_date
@@ -173,6 +180,8 @@ async def timeline(
                 user,
             ),
         ):
+            if reg.id in hidden:
+                continue
             add(
                 reg.attendance_date,
                 "attendance",

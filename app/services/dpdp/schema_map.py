@@ -429,6 +429,13 @@ TABLES: dict[str, TableClassification] = {
         {"document_number": "statutory_identifier", "dependant_name": "dependent"},
         secondary_principal=THIRD,
     ),
+    # A card may be a family member's: their name, policy and card file.
+    "employee_insurance_cards": _p(
+        EMP,
+        "health",
+        {"member_name": "dependent", "file_key": "documents"},
+        secondary_principal=THIRD,
+    ),
     "handbooks": _none("A handbook HR writes for everyone - about nobody in particular."),
     "company_documents": _none(
         "The company's own policies and handbooks - about nobody in particular."

@@ -241,6 +241,7 @@ from app.models.employee import (
     ProfileChangeRequest,
     ProfileChangeStatus,
 )
+from app.models.employee_insurance import EmployeeInsuranceCard, InsuranceCardKind
 from app.models.engagement import EventRsvp, Poll, PollVote, RsvpResponse, TeamEvent
 from app.models.esop import (
     EsopExercise,
@@ -864,6 +865,7 @@ __all__ = [
     "EmployeeBankAccount",
     "EmployeeDocument",
     "EmployeeInputStateEnum",
+    "EmployeeInsuranceCard",
     "EmployeePfElection",
     "EmployeeProfile",
     "EmployeeSalary",
@@ -960,6 +962,7 @@ __all__ = [
     "IncrementCycleStatusEnum",
     "IncrementMatrixRow",
     "IncrementRecommendation",
+    "InsuranceCardKind",
     "InterestType",
     "Interview",
     "InterviewFeedback",

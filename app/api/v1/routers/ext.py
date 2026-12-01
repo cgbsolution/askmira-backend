@@ -25,7 +25,13 @@ from app.models.attendance import AttendanceDay, AttendancePunch, PunchDirection
 from app.models.audit import AuditAction
 from app.models.employee import Employee
 from app.models.hiring import Requisition, RequisitionStatus
-from app.models.leave import Holiday, LeaveBalance, LeaveRequest, LeaveType
+from app.models.leave import (
+    Holiday,
+    LeaveBalance,
+    LeaveRequest,
+    LeaveRequestStatus,
+    LeaveType,
+)
 from app.models.org import Department, Location
 from app.models.user import User
 from app.schemas.employee import EmployeeCreate, EmployeeUpdate
@@ -137,7 +143,11 @@ async def leave_requests(
     start: date = Query(alias="from"),
     end: date = Query(alias="to"),
 ) -> list[dict[str, Any]]:
-    """Leave overlapping the range: who, which type, which days, and its status."""
+    """Decided leave overlapping the range: who, which type, which days, and its status.
+
+    A request still waiting is left out. It is its approver's, and the keys are
+    HR's: the portal does not show it to them either.
+    """
     _range(start, end)
     rows = (
         await session.execute(
@@ -145,7 +155,11 @@ async def leave_requests(
                 select(LeaveRequest, LeaveType, Employee)
                 .join(LeaveType, LeaveType.id == LeaveRequest.leave_type_id)
                 .join(Employee, Employee.id == LeaveRequest.employee_id)
-                .where(LeaveRequest.start_date <= end, LeaveRequest.end_date >= start)
+                .where(
+                    LeaveRequest.start_date <= end,
+                    LeaveRequest.end_date >= start,
+                    LeaveRequest.status != LeaveRequestStatus.PENDING,
+                )
                 .order_by(LeaveRequest.start_date),
                 LeaveRequest,
                 actor,

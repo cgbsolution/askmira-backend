@@ -32,6 +32,7 @@ from app.models.grounding import (
     PromptInjectionAttempt,
 )
 from app.models.user import User
+from app.services.approvals import waiting
 from app.services.grounding import citations as citation_engine
 from app.services.grounding import confidence as confidence_engine
 from app.services.grounding import injection as injection_engine
@@ -259,6 +260,11 @@ async def _fetch(
     if source == "holidays":
         stmt = stmt.where(*await _own_holiday_calendar(session, user, table))
         stmt = stmt.order_by(table.c.holiday_date)
+    if source == "leave_requests":
+        # A waiting request is its approver's: an answer must not show it to HR.
+        hidden = await waiting.hidden_leave(session, user)
+        if hidden:
+            stmt = stmt.where(table.c.id.not_in(hidden))
 
     if subject_column and subject_column in table.c:
         column = table.c[subject_column]

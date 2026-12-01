@@ -193,8 +193,15 @@ def test_an_hr_ops_user_is_offered_hr_starters_but_not_payroll_ones() -> None:
     assert "statutory_contribution_summary" not in keys
 
 
-def test_an_admin_is_offered_every_starter() -> None:
-    assert len(starters_for("admin")) == len(STARTERS)
+def test_an_admin_is_offered_every_starter_but_the_one_over_waiting_requests() -> None:
+    """Waiting leave is the manager's to see. For HR that report would always be
+    empty, and an empty one would read as "nothing is waiting"."""
+    everything = {s.key for s in STARTERS}
+    for role in ("admin", "sub_admin"):
+        offered = {s["key"] for s in starters_for(role)}
+        assert "pending_leave_requests" not in offered
+    assert {s["key"] for s in starters_for("admin")} == everything - {"pending_leave_requests"}
+    assert "pending_leave_requests" in {s["key"] for s in starters_for("manager")}
 
 
 def test_the_financial_year_starters_resolve_to_april(monkeypatch) -> None:
