@@ -381,7 +381,7 @@ async def timeline(
             add(
                 record.resignation_date,
                 "exit",
-                f"Exit: {_human(record.exit_type)}",
+                f"Exit: {_human(record.exit_type.word)}",
                 f"Last day {last_day:%d %b %Y}" if last_day else None,
                 record.status,
             )

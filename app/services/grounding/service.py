@@ -20,7 +20,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import permissions
@@ -99,34 +99,14 @@ def _narrowing(table: Any, today: date) -> list[Any]:
 
 
 async def _own_holiday_calendar(session: AsyncSession, user: User, table: Any) -> list[Any]:
-    """The requester's own holiday calendar: the company's and their project's.
+    """The requester's own holiday calendar, by the same rules as everywhere
+    else: their state, their project and what the project has switched off."""
+    from app.services.leave import holiday_calendar
 
-    Never another project's — a client's holidays are not everyone's — and not
-    the company's from the day the requester's project keeps its own.
-    """
-    from app.models.timesheets import Project
-
-    project_id, own_from = None, None
-    if user.employee_id is not None:
-        row = (
-            await session.execute(
-                tenant_scoped(
-                    select(Employee.project_id, Project.own_holidays_from)
-                    .outerjoin(Project, Project.id == Employee.project_id)
-                    .where(Employee.id == user.employee_id),
-                    Employee,
-                    user,
-                )
-            )
-        ).first()
-        if row is not None:
-            project_id, own_from = row
-    company = table.c.project_id.is_(None)
-    if own_from is not None:
-        company = and_(company, table.c.holiday_date < own_from)
-    if project_id is None:
-        return [company]
-    return [or_(company, table.c.project_id == project_id)]
+    ids = await holiday_calendar.readable_holiday_ids(
+        session, user, since=date.today() - timedelta(days=31)
+    )
+    return [table.c.id.in_(ids)]
 
 
 def _bad_request(detail: str) -> HTTPException:

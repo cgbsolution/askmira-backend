@@ -59,7 +59,21 @@ def week_of_month(day: date) -> int:
 
 
 def shift_off_on(shift: object, day: date) -> bool:
-    """Whether `day` is a weekly off on a shift: every-week offs, then alternate weeks."""
+    """Whether `day` is off on a shift: the date HR picked on its calendar, if
+    they did, then every-week offs, then alternate weeks.
+
+    The one rule for every module (attendance, leave counting, payroll's
+    working days, swaps, coverage), so a date marked on the calendar is an off
+    day, or a working day, everywhere at once.
+    """
+    picked = (getattr(shift, "calendar_days", None) or {}).get(day.isoformat())
+    if picked is not None:
+        return picked == "off"
+    return pattern_off_on(shift, day)
+
+
+def pattern_off_on(shift: object, day: date) -> bool:
+    """Whether the shift's repeating pattern makes `day` off, its calendar aside."""
     weekday = day.isoweekday()
     if weekday in (getattr(shift, "weekly_off_days", None) or []):
         return True
@@ -172,6 +186,14 @@ class Shift(Base, UUIDMixin, TenantMixin, TimestampMixin):
         JSONB, default=dict, server_default=text("'{}'::jsonb"), nullable=False
     )
 
+    #: Single dates HR decided on the shift's calendar, over the pattern above:
+    #: `{"2026-12-08": "off", "2026-12-12": "working"}`. A shift with no
+    #: pattern and only these is "28 working days this month": the off days are
+    #: whichever ones were picked.
+    calendar_days: Mapped[dict] = mapped_column(
+        JSONB, default=dict, server_default=text("'{}'::jsonb"), nullable=False
+    )
+
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
     # The workspace's general shift: evaluates anyone with no shift or roster
@@ -233,6 +255,39 @@ class ShiftAssignment(Base, UUIDMixin, TenantMixin, TimestampMixin):
     effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     shift: Mapped[Shift] = relationship(lazy="selectin")
+
+
+class ProjectShift(Base, UUIDMixin, TenantMixin, TimestampMixin):
+    """The shift everyone on a project works from a date, unless they have a
+    shift or roster of their own.
+
+    Its hours and off days are the project's: one client works six days,
+    another alternate Saturdays. The row in force on a date is the latest one
+    that has started; a null shift goes back to the company's work week. A row
+    that has started is never edited, so past days keep the shift they had.
+    """
+
+    __tablename__ = "project_shifts"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "project_id", "effective_from", name="uq_project_shifts_project_from"
+        ),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE", name="fk_project_shifts_project_id"),
+        nullable=False,
+        index=True,
+    )
+    shift_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("shifts.id", ondelete="RESTRICT", name="fk_project_shifts_shift_id"),
+        nullable=True,
+    )
+    effective_from: Mapped[date] = mapped_column(Date, nullable=False)
+
+    shift: Mapped[Shift | None] = relationship(lazy="selectin")
 
 
 class Roster(Base, UUIDMixin, TenantMixin, TimestampMixin):

@@ -1,4 +1,4 @@
-"""HR marks somebody Exited or Absconding straight from the record's Status (2026-11-19)."""
+"""HR marks somebody Exited or Abscond straight from the record's Status (2026-11-19)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,11 @@ from app.models.tenant import Tenant
 from app.models.user import User, UserRole
 from app.schemas.employee import EmployeeSummary, EmployeeUpdate
 from app.services import employee as employee_service
+from app.services import employee_export, employee_timeline
 from app.services.attendance.service import local_today
+from app.services.exit_workflow.service import initiate_exit
+from app.services.reporting.compiler import Definition, Filter, Operator, Selection
+from app.services.reporting.service import run_definition
 from tests.integration.conftest import requires_db
 
 pytestmark = requires_db
@@ -64,7 +68,7 @@ async def test_absconding_marks_them_left_and_switches_off_the_login(
             )
         )
     ).one()
-    assert row.summary == f"Marked ACM001 as absconding (last working day {last_day})"
+    assert row.summary == f"Marked ACM001 as abscond (last working day {last_day})"
     assert row.changes["status"]["to"] == "EmploymentStatus.EXITED"
     assert row.changes["logins_deactivated"]["to"] == "1"
     # Lists say how they left.
@@ -144,3 +148,52 @@ async def test_nobody_marks_themselves_as_left(
             ),
         )
     assert refused.value.status_code == 403
+
+
+async def test_everywhere_says_abscond_not_absconding(
+    session: AsyncSession, hr_user: User, employee: Employee
+) -> None:
+    today = await local_today(session, hr_user)
+    record = await initiate_exit(
+        session,
+        hr_user,
+        employee_id=employee.id,
+        exit_type=ExitType.ABSCONDING,
+        resignation_date=today,
+        approved_last_working_day=today,
+    )
+    opened = (
+        await session.scalars(select(AuditLog).where(AuditLog.entity_id == record.id))
+    ).first()
+    assert "abscond exit for ACM001" in opened.summary
+
+    history = await employee_timeline.timeline(session, hr_user, employee.id)
+    assert "Exit: abscond" in [event["title"] for event in history["events"]]
+
+    # Reports show the word, and filter on it as well as on the stored value.
+    for wanted in ("Abscond", "absconding"):
+        result = await run_definition(
+            session,
+            hr_user,
+            Definition(
+                entity_key="exit_record",
+                selections=(Selection("exit_type"), Selection("exit_count", "count")),
+                filters=(Filter("exit_type", Operator.EQUALS, wanted),),
+                group_by=("exit_type",),
+            ),
+        )
+        assert [row[0] for row in result["rows"]] == ["abscond"], wanted
+
+    await employee_service.update_employee(
+        session,
+        hr_user,
+        employee.id,
+        EmployeeUpdate(
+            status=EmploymentStatus.EXITED, exit_type=ExitType.ABSCONDING, date_of_exit=today
+        ),
+    )
+    file = await employee_export.export_employees(
+        session, hr_user, employee_export.ExportFilters(), file_type="csv"
+    )
+    text = file.content.decode("utf-8-sig")
+    assert "Abscond" in text and "Absconding" not in text

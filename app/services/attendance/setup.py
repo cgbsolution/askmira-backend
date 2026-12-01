@@ -17,8 +17,9 @@ month that has been paid.
 from __future__ import annotations
 
 import uuid
-from datetime import time, timedelta
+from datetime import date, time, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import HTTPException, Request, status
@@ -27,22 +28,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import tenant_scoped
 from app.models.attendance import (
+    ProjectShift,
     Roster,
     RosterAssignment,
     RosterDay,
     Shift,
     ShiftAssignment,
     WorkLocation,
+    pattern_off_on,
+    shift_off_on,
 )
 from app.models.audit import AuditAction
 from app.models.employee import Employee
 from app.models.org import Location
 from app.models.tenant import Tenant
+from app.models.timesheets import Project
 from app.models.user import User, UserRole
 from app.schemas.attendance import (
     AssignmentRead,
     AttendanceSettings,
     AttendanceSettingsRead,
+    ProjectShiftRead,
+    ProjectShiftSet,
+    ProjectShiftStep,
     RosterAssignmentCreate,
     RosterCreate,
     RosterUpdate,
@@ -98,6 +106,10 @@ def _conflict(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
 
+def _unprocessable(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+
+
 def _snapshot(shift: Shift) -> dict[str, Any]:
     out: dict[str, Any] = {"code": shift.code, "active": shift.active}
     for field in _SHIFT_FIELDS:
@@ -108,7 +120,53 @@ def _snapshot(shift: Shift) -> dict[str, Any]:
             value = str(value)
         out[field] = value
     out["required_course_ids"] = list(shift.required_course_ids or [])
+    out["calendar_days"] = dict(shift.calendar_days or {})
     return out
+
+
+async def _calendar(
+    session: AsyncSession, user: User, data: ShiftCreate | ShiftUpdate
+) -> dict[str, str]:
+    """The dates HR decided, as stored. One from today on that only repeats the
+    pattern is dropped; a past one is kept, so a later change of pattern cannot
+    reach back and change it."""
+    from app.services.attendance import service as attendance_service
+
+    today = await attendance_service.local_today(session, user)
+    return {
+        day.isoformat(): choice
+        for day, choice in sorted(data.calendar_days.items())
+        if day < today or (choice == "off") != pattern_off_on(data, day)
+    }
+
+
+async def _refuse_locked_dates(
+    session: AsyncSession, user: User, shift: Shift, data: ShiftUpdate, calendar: dict[str, str]
+) -> None:
+    """A calendar change never reaches a day payroll has already used.
+
+    Asked before the shift is touched, so a refusal leaves nothing half-changed.
+    """
+    from app.services.attendance import service as attendance_service
+
+    after = SimpleNamespace(
+        weekly_off_days=data.weekly_off_days,
+        alternate_off_weeks=data.alternate_off_weeks,
+        calendar_days=calendar,
+    )
+    before = shift.calendar_days or {}
+    for day in sorted({*before, *calendar}):
+        on = date.fromisoformat(day)
+        if before.get(day) == calendar.get(day) or shift_off_on(shift, on) == shift_off_on(
+            after, on
+        ):
+            continue
+        lock = await attendance_service._any_lock_overlapping(session, user, on, on)
+        if lock is not None:
+            raise _conflict(
+                f"{on:%d %b %Y} is in a locked attendance period ({lock.period_start:%d %b} to "
+                f"{lock.period_end:%d %b %Y}), so it cannot be changed on the calendar."
+            )
 
 
 # ── Shifts ──────────────────────────────────────────────────────────────────
@@ -156,6 +214,7 @@ async def create_shift(
         active=True,
         is_default=has_default is None,
         **{field: getattr(data, field) for field in _SHIFT_FIELDS},
+        calendar_days=await _calendar(session, user, data),
         required_course_ids=await qualifications.check_course_ids(
             session, user, data.required_course_ids
         ),
@@ -189,8 +248,17 @@ async def update_shift(
     before = _snapshot(shift)
     await _check_site(session, user, data.location_id)
     data.work_area = (data.work_area or "").strip() or None
+    if not data.active:
+        await _refuse_retiring_project_shift(session, user, shift)
+    # Left out (an older client): the calendar stays as it is.
+    calendar = None
+    if "calendar_days" in data.model_fields_set:
+        calendar = await _calendar(session, user, data)
+        await _refuse_locked_dates(session, user, shift, data, calendar)
     for field in _SHIFT_FIELDS:
         setattr(shift, field, getattr(data, field))
+    if calendar is not None:
+        shift.calendar_days = calendar
     shift.required_course_ids = await qualifications.check_course_ids(
         session, user, data.required_course_ids
     )
@@ -218,6 +286,29 @@ async def update_shift(
     await session.commit()
     await session.refresh(shift)
     return shift
+
+
+async def _refuse_retiring_project_shift(session: AsyncSession, user: User, shift: Shift) -> None:
+    """A shift a project works now, or will, stays active."""
+    from app.services.attendance import service as attendance_service
+
+    today = await attendance_service.local_today(session, user)
+    names = [
+        project.name
+        for project, steps in await _project_steps(session, user)
+        if any(
+            step.shift_id == shift.id
+            for step in (
+                *(s for s in steps if s.effective_from > today),
+                *[s for s in steps if s.effective_from <= today][:1],
+            )
+        )
+    ]
+    if names:
+        raise _conflict(
+            f"{', '.join(sorted(names))} {'works' if len(names) == 1 else 'work'} this shift. "
+            "Give the project another shift under Assignments before deactivating it."
+        )
 
 
 async def set_default_shift(
@@ -260,6 +351,158 @@ async def set_default_shift(
     await session.commit()
     await session.refresh(shift)
     return shift
+
+
+# ── Project shifts ──────────────────────────────────────────────────────────
+
+
+async def _project_steps(
+    session: AsyncSession, user: User
+) -> list[tuple[Project, list[ProjectShift]]]:
+    """Every project with its shifts, the latest start first."""
+    steps: dict[uuid.UUID, list[ProjectShift]] = {}
+    for row in (
+        await session.scalars(
+            tenant_scoped(
+                select(ProjectShift).order_by(ProjectShift.effective_from.desc()),
+                ProjectShift,
+                user,
+            )
+        )
+    ).all():
+        steps.setdefault(row.project_id, []).append(row)
+    projects = (
+        await session.scalars(tenant_scoped(select(Project).order_by(Project.name), Project, user))
+    ).all()
+    return [(project, steps.get(project.id, [])) for project in projects]
+
+
+def _project_shift_read(
+    project: Project, steps: list[ProjectShift], headcount: int
+) -> ProjectShiftRead:
+    return ProjectShiftRead(
+        project_id=project.id,
+        code=project.code,
+        name=project.name,
+        active=project.active,
+        headcount=headcount,
+        steps=[
+            ProjectShiftStep(effective_from=step.effective_from, shift_id=step.shift_id)
+            for step in steps
+        ],
+    )
+
+
+async def list_project_shifts(session: AsyncSession, user: User) -> list[ProjectShiftRead]:
+    """Each project's shift over time. A closed project is listed only while
+    somebody is still on it."""
+    from app.services.timesheets import project_headcounts
+
+    counts = await project_headcounts(session, user)
+    return [
+        _project_shift_read(project, steps, counts.get(project.id, 0))
+        for project, steps in await _project_steps(session, user)
+        if project.active or counts.get(project.id, 0)
+    ]
+
+
+async def set_project_shift(
+    session: AsyncSession,
+    user: User,
+    project_id: uuid.UUID,
+    data: ProjectShiftSet,
+    request: Request | None = None,
+) -> ProjectShiftRead:
+    """The shift a project's people work from a date, or the company's again.
+
+    The date may be in the past while its month is open (the days change when
+    recomputed), never inside a locked period and never before a step that has
+    already started. Anything scheduled on or after it is replaced.
+    """
+    from app.services.attendance import service as attendance_service
+    from app.services.timesheets import project_headcounts
+
+    # Two changes to one project take turns, each starting from the other.
+    locked = await session.scalar(
+        tenant_scoped(
+            select(Project.id).where(Project.id == project_id).with_for_update(), Project, user
+        )
+    )
+    found = next(
+        (pair for pair in await _project_steps(session, user) if pair[0].id == locked), None
+    )
+    if found is None:
+        raise _not_found("Project")
+    project, steps = found
+    shift = None
+    if data.shift_id is not None:
+        shift = await _shift(session, user, data.shift_id)
+        if not shift.active:
+            raise _unprocessable(f"Shift {shift.code} is inactive. Choose an active one.")
+        if shift.location_id is not None or shift.required_course_ids:
+            raise _unprocessable(
+                f"Shift {shift.code} is for one site or needs courses, so it is given person "
+                "by person under Assignments. Choose another shift for the whole project."
+            )
+    start = data.effective_from
+    await attendance_service.require_open_from(session, user, start)
+    today = await attendance_service.local_today(session, user)
+    later = next((s for s in steps if start < s.effective_from <= today), None)
+    if later is not None:
+        raise _conflict(
+            f"{project.name} already has a change from {later.effective_from:%d %b %Y}. "
+            "Choose that day or later."
+        )
+
+    replaced = [s for s in steps if s.effective_from >= start]
+    kept = [s for s in steps if s.effective_from < start]
+    in_force = kept[0].shift_id if kept else None
+    for step in replaced:
+        await session.delete(step)
+    await session.flush()
+    if in_force != data.shift_id:
+        row = ProjectShift(
+            tenant_id=user.tenant_id,
+            project_id=project.id,
+            shift_id=data.shift_id,
+            effective_from=start,
+        )
+        session.add(row)
+        await session.flush()
+        await session.refresh(row)
+        kept = [row, *kept]
+    elif not replaced:
+        counts = await project_headcounts(session, user)
+        return _project_shift_read(project, steps, counts.get(project.id, 0))
+
+    await audit.record(
+        session,
+        tenant_id=user.tenant_id,
+        action=AuditAction.UPDATE,
+        entity_type="project",
+        entity_id=project.id,
+        actor=user,
+        changes={
+            "shift_id": str(data.shift_id) if data.shift_id else None,
+            "effective_from": start.isoformat(),
+            "replaced": [
+                {
+                    "effective_from": s.effective_from.isoformat(),
+                    "shift_id": str(s.shift_id) if s.shift_id else None,
+                }
+                for s in replaced
+            ],
+        },
+        summary=(
+            f"{project.name} works shift {shift.code} from {start}"
+            if shift is not None
+            else f"{project.name} follows the company's work week from {start}"
+        ),
+        request=request,
+    )
+    await session.commit()
+    counts = await project_headcounts(session, user)
+    return _project_shift_read(project, kept, counts.get(project.id, 0))
 
 
 # ── Rosters ─────────────────────────────────────────────────────────────────

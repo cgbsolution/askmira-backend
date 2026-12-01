@@ -108,6 +108,8 @@ KEEP_TABLES: frozenset[str] = frozenset(
         "onboarding_templates",
         "payroll_rule_sets",
         "product_links",
+        "project_holiday_rules",
+        "project_shifts",
         "projects",
         "salary_components",
         "salary_structure_components",

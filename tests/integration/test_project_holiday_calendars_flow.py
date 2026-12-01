@@ -1,28 +1,28 @@
 """Project-wise holiday calendars.
 
 A staffing company deploys its people to clients' projects, and the people on
-a client's project keep the client's holidays. Each project has a calendar:
-the company's holidays plus any added for it, or — once it keeps its own — the
-project's holidays only, from a date, so a month already worked out keeps the
-holidays it was paid for. HR starts an own calendar with a copy of the
-company's and copies calendars between projects. Attendance, leave counting,
-the calendars and Miraa all read it through the one resolver.
+a client's project keep the client's holidays. Each project switches the
+company's national holidays, its state holidays and its own list on or off
+from a date, so state and project decide together what somebody gets and a
+month already worked out keeps the holidays it was paid for. HR starts a
+project's list with a copy of the company's and copies lists between projects.
+Attendance, leave counting, the calendars and Miraa all read the one resolver.
 """
 
 from __future__ import annotations
 
 import uuid
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.attendance import AttendanceDay, AttendanceStatus
+from app.models.attendance import AttendanceDay, AttendancePeriodLock, AttendanceStatus
 from app.models.audit import AuditLog
 from app.models.employee import Employee, EmploymentStatus
-from app.models.leave import Holiday, OptionalHolidaySelection
+from app.models.leave import Holiday, OptionalHolidaySelection, ProjectHolidayRule
 from app.models.org import LegalEntity, Location
 from app.models.tenant import Tenant
 from app.models.timesheets import Project
@@ -62,6 +62,18 @@ async def _project(
     await session.commit()
     await session.refresh(row)
     return row
+
+
+def _own_only(tenant: Tenant, project: Project, start: date) -> ProjectHolidayRule:
+    """The project keeps only its own holidays from a date."""
+    return ProjectHolidayRule(
+        tenant_id=tenant.id,
+        project_id=project.id,
+        effective_from=start,
+        national_on=False,
+        state_on=False,
+        own_on=True,
+    )
 
 
 async def _person(
@@ -194,7 +206,27 @@ async def test_a_project_holiday_is_for_the_people_on_that_project_only(
     ).status_code == 403
 
 
-async def test_a_project_keeping_its_own_calendar_drops_the_companys_from_that_date(
+async def _switch(
+    client: httpx.AsyncClient,  # noqa: F811
+    user: User,
+    project: Project,
+    start: date,
+    *,
+    copy: bool = False,
+    only: bool = False,
+    **layers: bool,
+) -> httpx.Response:
+    """Set the switches named and the rest on, or (`only`) just the ones named."""
+    if not only:
+        layers = {"national": True, "state": True, "own": True, **layers}
+    return await client.put(
+        f"{API}/leave/holiday-calendars/{project.id}?year={YEAR}",
+        json={**layers, "effective_from": start.isoformat(), "copy_company_holidays": copy},
+        headers=bearer(user),
+    )
+
+
+async def test_a_project_can_drop_the_companys_holidays_and_start_from_a_copy(
     session: AsyncSession,
     client: httpx.AsyncClient,  # noqa: F811
     tenant: Tenant,
@@ -215,32 +247,29 @@ async def test_a_project_keeping_its_own_calendar_drops_the_companys_from_that_d
     await _holiday(client, hr, "First", first)
     await _holiday(client, hr, "Second", second)
     span = (gone_by, TODAY + timedelta(days=40))
-    url = f"{API}/leave/holiday-calendars/{dxc.id}?year={YEAR}"
+    own_only = {"national": False, "state": False}
 
-    # Not from a day already worked out with the company's holidays.
-    backdated = await client.put(
-        url, json={"own_holidays_from": (TODAY - timedelta(days=1)).isoformat()}, headers=bearer(hr)
-    )
+    # Not from a day already worked out.
+    backdated = await _switch(client, hr, dxc, TODAY - timedelta(days=1), **own_only)
     assert backdated.status_code == 422, backdated.text
+    # Copied holidays need somewhere to apply.
+    nowhere = await _switch(client, hr, dxc, TODAY, **own_only, own=False, copy=True)
+    assert nowhere.status_code == 422, nowhere.text
 
-    turned_on = await client.put(
-        url, json={"own_holidays_from": TODAY.isoformat()}, headers=bearer(hr)
-    )
-    assert turned_on.status_code == 200, turned_on.text
-    assert turned_on.json()["own_holidays_from"] == TODAY.isoformat()
-    assert turned_on.json()["copied"] is None
+    turned_off = await _switch(client, hr, dxc, TODAY, **own_only)
+    assert turned_off.status_code == 200, turned_off.text
+    body = turned_off.json()
+    assert (body["national"], body["state"], body["own"]) == (False, False, True)
+    assert body["since"] == TODAY.isoformat() and body["copied"] is None
     # Before the date the company's holidays still count; from it, only the project's.
     assert await _days(session, hr, [on_dxc, on_company], *span) == [
         {gone_by},
         {gone_by, first, second},
     ]
 
-    # Start it with the company's holidays from that date.
-    seeded = await client.put(
-        url,
-        json={"own_holidays_from": TODAY.isoformat(), "copy_company_holidays": True},
-        headers=bearer(hr),
-    )
+    # Back on, then off again, starting the project's list with a copy.
+    assert (await _switch(client, hr, dxc, TODAY)).json()["since"] is None
+    seeded = await _switch(client, hr, dxc, TODAY, **own_only, copy=True)
     assert seeded.status_code == 200, seeded.text
     assert seeded.json()["copied"] == {
         "copied": 2,
@@ -250,14 +279,15 @@ async def test_a_project_keeping_its_own_calendar_drops_the_companys_from_that_d
     }
     assert seeded.json()["own_count"] == 2
     assert await _days(session, hr, [on_dxc], *span) == [{gone_by, first, second}]
+    # Twice is harmless.
+    again = await _switch(client, hr, dxc, TODAY, **own_only, copy=True)
+    assert again.json()["copied"]["copied"] == 0 and again.json()["own_count"] == 2
 
     # The client does not give the second one: removed from its calendar only.
-    project_rows = (
-        await client.get(
-            f"{API}/leave/holidays?year={YEAR}&project_id={dxc.id}", headers=bearer(hr)
-        )
-    ).json()
-    dxc_second = next(r for r in project_rows if r["name"] == "Second" and r["project_id"])
+    listed = await client.get(
+        f"{API}/leave/holidays?year={YEAR}&project_id={dxc.id}", headers=bearer(hr)
+    )
+    dxc_second = next(r for r in listed.json() if r["name"] == "Second" and r["project_id"])
     assert (
         await client.delete(f"{API}/leave/holidays/{dxc_second['id']}", headers=bearer(hr))
     ).status_code == 204
@@ -269,27 +299,18 @@ async def test_a_project_keeping_its_own_calendar_drops_the_companys_from_that_d
         {gone_by, first, second, third},
     ]
 
-    projects = (await client.get(f"{API}/timesheets/projects", headers=bearer(hr))).json()
-    assert projects[0]["own_holidays_from"] == TODAY.isoformat()
-
-    # A start date that has passed is not moved: the days since used it.
-    started = TODAY - timedelta(days=3)
-    dxc.own_holidays_from = started
-    await session.commit()
-    moved = await client.put(
-        url, json={"own_holidays_from": (TODAY + timedelta(days=2)).isoformat()}, headers=bearer(hr)
-    )
-    assert moved.status_code == 409, moved.text
-    kept = await client.put(
-        url, json={"own_holidays_from": started.isoformat()}, headers=bearer(hr)
-    )
-    assert kept.status_code == 200, kept.text
-
-    # Back to the company calendar: its holidays apply again, the project's own too.
-    off = await client.put(url, json={"own_holidays_from": None}, headers=bearer(hr))
-    assert off.status_code == 200, off.text
-    assert off.json()["own_holidays_from"] is None
-    assert await _days(session, hr, [on_dxc], *span) == [{gone_by, first, second, third}]
+    # A change that has started stays as it was when another is made later.
+    back = TODAY + timedelta(days=15)
+    planned = await _switch(client, hr, dxc, back)
+    assert planned.json()["national"] is False  # still off today
+    assert planned.json()["upcoming"] == [
+        {"effective_from": back.isoformat(), "national": True, "state": True, "own": True}
+    ]
+    assert await _days(session, hr, [on_dxc], *span) == [{gone_by, first, third}]
+    # Asking for what is already in force takes the planned change back.
+    cancelled = await _switch(client, hr, dxc, back, **own_only)
+    assert cancelled.json()["upcoming"] == []
+    assert await _days(session, hr, [on_dxc], *span) == [{gone_by, first}]
 
     summaries = (
         await session.scalars(
@@ -299,14 +320,198 @@ async def test_a_project_keeping_its_own_calendar_drops_the_companys_from_that_d
         )
     ).all()
     assert summaries == [
-        f"DXC INET keeps its own holiday calendar from {TODAY}",
-        f"DXC INET keeps its own holiday calendar from {TODAY}",
-        "DXC INET follows the company holiday calendar again",
+        f"DXC INET gets project holidays from {TODAY}",
+        f"DXC INET gets national, state, project holidays from {TODAY}",
+        f"DXC INET gets project holidays from {TODAY}",
+        f"DXC INET gets project holidays from {TODAY}",
+        f"DXC INET gets national, state, project holidays from {back}",
+        f"DXC INET gets project holidays from {back}",
     ]
     # Only HR sets it.
-    assert (
-        await client.put(url, json={"own_holidays_from": None}, headers=bearer(on_dxc))
-    ).status_code == 403
+    assert (await _switch(client, on_dxc, dxc, TODAY)).status_code == 403
+
+
+async def test_state_and_project_decide_together_which_holidays_somebody_gets(
+    session: AsyncSession,
+    client: httpx.AsyncClient,  # noqa: F811
+    tenant: Tenant,
+    legal_entity: LegalEntity,
+    location: Location,
+) -> None:
+    """A workspace like Artbox: one project's people sit in several states."""
+    mumbai = Location(
+        tenant_id=tenant.id,
+        legal_entity_id=legal_entity.id,
+        name="Mumbai",
+        code="BOM",
+        city="Mumbai",
+        state_code="MH",
+    )
+    session.add(mumbai)
+    await session.commit()
+    artbox = await _project(session, tenant, "ARTBOX")
+    hr = await _person(session, tenant, "Hari", role=UserRole.ADMIN)
+    karnataka = await _person(session, tenant, "Kavya", project=artbox, location=location)
+    maharashtra = await _person(session, tenant, "Mihir", project=artbox, location=mumbai)
+    nowhere = await _person(session, tenant, "Nina", project=artbox)
+    off_project = await _person(session, tenant, "Omkar", location=mumbai)
+    everyone = [karnataka, maharashtra, nowhere, off_project]
+
+    days = {
+        name: TODAY + timedelta(days=n)
+        for n, name in enumerate(("national", "ka", "mh", "office", "own", "own_ka"), start=20)
+    }
+    await _holiday(client, hr, "National", days["national"])
+    await _holiday(client, hr, "Karnataka", days["ka"], state_code="KA")
+    await _holiday(client, hr, "Maharashtra", days["mh"], state_code="MH")
+    await _holiday(client, hr, "Mumbai office", days["office"], location_id=str(mumbai.id))
+    await _holiday(client, hr, "Client day", days["own"], project_id=str(artbox.id))
+    # One project's holiday in one state.
+    await _holiday(
+        client, hr, "Client KA day", days["own_ka"], project_id=str(artbox.id), state_code="KA"
+    )
+    span = (TODAY, TODAY + timedelta(days=40))
+
+    async def got() -> list[set[str]]:
+        by_date = {day: name for name, day in days.items()}
+        return [{by_date[d] for d in found} for found in await _days(session, hr, everyone, *span)]
+
+    off_project_days = {"national", "mh", "office"}
+    assert await got() == [
+        {"national", "ka", "own", "own_ka"},
+        {"national", "mh", "office", "own"},
+        {"national", "own"},
+        off_project_days,
+    ]
+
+    # Each switch on its own, then every one off: no holidays for the project
+    # and no change for anybody else.
+    switches = {
+        "national": ({"ka", "own", "own_ka"}, {"mh", "office", "own"}, {"own"}),
+        "state": ({"national", "own", "own_ka"}, {"national", "own"}, {"national", "own"}),
+        "own": ({"national", "ka"}, {"national", "mh", "office"}, {"national"}),
+    }
+    for layer, expected in switches.items():
+        saved = await _switch(client, hr, artbox, TODAY, **{layer: False})
+        assert saved.status_code == 200, saved.text
+        assert await got() == [*expected, off_project_days], layer
+    nothing = await _switch(client, hr, artbox, TODAY, national=False, state=False, own=False)
+    assert nothing.json()["holiday_count"] == 0
+    assert await got() == [set(), set(), set(), off_project_days]
+    assert await _names(client, karnataka) == []
+    await _switch(client, hr, artbox, TODAY)
+
+    # HR sees what the project's people in one state get, and one state's
+    # company list without any project's.
+    in_state = f"&project_id={artbox.id}&state_code="
+    assert await _names(client, hr, f"{in_state}KA") == [
+        "National",
+        "Karnataka",
+        "Client day",
+        "Client KA day",
+    ]
+    assert await _names(client, hr, f"{in_state}MH") == [
+        "National",
+        "Maharashtra",
+        "Mumbai office",
+        "Client day",
+    ]
+    assert await _names(client, hr, "&state_code=KA") == ["National", "Karnataka"]
+    assert await _names(client, hr, "&state_code=KA&scope=all") == [
+        "National",
+        "Karnataka",
+        "Client day",
+        "Client KA day",
+    ]
+
+    # Who has no work location, and so no state holidays, is counted.
+    calendars = (
+        await client.get(f"{API}/leave/holiday-calendars?year={YEAR}", headers=bearer(hr))
+    ).json()
+    assert {c["name"]: c["without_location"] for c in calendars} == {
+        "Company calendar": 2,  # Hari and Nina
+        "ARTBOX": 1,
+    }
+
+
+async def test_one_switch_never_undoes_another(
+    session: AsyncSession,
+    client: httpx.AsyncClient,  # noqa: F811
+    tenant: Tenant,
+) -> None:
+    """Two quick changes, two people, or one planned ahead: each change keeps
+    the switches it does not name as they are on its date."""
+    dxc = await _project(session, tenant, "DXC-INET")
+    hr = await _person(session, tenant, "Hari", role=UserRole.ADMIN)
+
+    def now(body: dict) -> tuple[bool, bool, bool]:
+        return body["national"], body["state"], body["own"]
+
+    await _switch(client, hr, dxc, TODAY, only=True, national=False)
+    both = await _switch(client, hr, dxc, TODAY, only=True, own=False)
+    assert now(both.json()) == (False, True, False)
+
+    # Planned: national back on in ten days. State off in twenty keeps it on.
+    soon, later = TODAY + timedelta(days=10), TODAY + timedelta(days=20)
+    await _switch(client, hr, dxc, soon, only=True, national=True)
+    planned = await _switch(client, hr, dxc, later, only=True, state=False)
+    assert now(planned.json()) == (False, True, False)
+    assert planned.json()["upcoming"] == [
+        {"effective_from": soon.isoformat(), "national": True, "state": True, "own": False},
+        {"effective_from": later.isoformat(), "national": True, "state": False, "own": False},
+    ]
+    # On a planned day itself, its own switches are the ones kept.
+    same_day = await _switch(client, hr, dxc, soon, only=True, own=True)
+    assert same_day.json()["upcoming"] == [
+        {"effective_from": soon.isoformat(), "national": True, "state": True, "own": True}
+    ]
+    # Copying needs the project's own holidays on, on that date.
+    refused = await _switch(client, hr, dxc, TODAY, only=True, state=False, copy=True)
+    assert refused.status_code == 422, refused.text
+
+
+async def test_switching_holidays_off_frees_optional_choices_and_respects_locks(
+    session: AsyncSession,
+    client: httpx.AsyncClient,  # noqa: F811
+    tenant: Tenant,
+) -> None:
+    dxc = await _project(session, tenant, "DXC-INET")
+    hr = await _person(session, tenant, "Hari", role=UserRole.ADMIN)
+    on_dxc = await _person(session, tenant, "Deepa", project=dxc)
+    on_company = await _person(session, tenant, "Ishan")
+    floating = await _holiday(client, hr, "Floating", TODAY + timedelta(days=30), is_optional=True)
+    for person in (on_dxc, on_company):
+        session.add(
+            OptionalHolidaySelection(
+                tenant_id=tenant.id,
+                employee_id=person.employee_id,
+                holiday_id=uuid.UUID(floating["id"]),
+                year=YEAR,
+            )
+        )
+    # Payroll has been locked to the end of the month, ahead of time.
+    locked_to = date(2026, 6, 30)
+    session.add(
+        AttendancePeriodLock(
+            tenant_id=tenant.id,
+            period_start=date(2026, 6, 1),
+            period_end=locked_to,
+            locked_by_user_id=hr.id,
+            locked_at=datetime.now(UTC),
+        )
+    )
+    await session.commit()
+
+    refused = await _switch(client, hr, dxc, TODAY, national=False)
+    assert refused.status_code == 409 and "01 Jul 2026" in refused.json()["detail"]
+    assert (await session.scalar(select(func.count(ProjectHolidayRule.id)))) == 0
+
+    open_day = locked_to + timedelta(days=1)
+    saved = await _switch(client, hr, dxc, open_day, national=False)
+    assert saved.status_code == 200, saved.text
+    # Deepa's choice no longer counts against her quota; Ishan's stands.
+    left = (await session.scalars(select(OptionalHolidaySelection.employee_id))).all()
+    assert left == [on_company.employee_id]
 
 
 async def test_copying_a_calendar_skips_what_is_there_past_days_and_other_companies(
@@ -320,7 +525,7 @@ async def test_copying_a_calendar_skips_what_is_there_past_days_and_other_compan
     await session.commit()
     dxc = await _project(session, tenant, "DXC-INET", entity=legal_entity)
     jio = await _project(session, tenant, "JIO", entity=legal_entity)
-    dxc.own_holidays_from = TODAY
+    session.add(_own_only(tenant, dxc, TODAY))
     await session.commit()
     hr = await _person(session, tenant, "Hari", role=UserRole.ADMIN)
     employee = await _person(session, tenant, "Deepa", project=dxc)
@@ -510,7 +715,7 @@ async def test_attendance_follows_the_project_calendar(
     tuesday = monday + timedelta(days=1)
     await _general_shift(session, hr_user)
     dxc = await _project(session, tenant, "DXC-INET", entity=legal_entity)
-    dxc.own_holidays_from = tuesday
+    session.add(_own_only(tenant, dxc, tuesday))
     on_dxc = await _person(
         session, tenant, "Deepa", project=dxc, entity=legal_entity, location=location
     )
@@ -554,7 +759,7 @@ async def test_miraa_reads_only_the_askers_own_project_holidays(
     soon = date.today() + timedelta(days=5)
     dxc = await _project(session, tenant, "DXC-INET")
     jio = await _project(session, tenant, "JIO")
-    jio.own_holidays_from = date.today()
+    session.add(_own_only(tenant, jio, date.today()))
     on_dxc = await _person(session, tenant, "Deepa", project=dxc)
     on_jio = await _person(session, tenant, "Jaya", project=jio)
     benched = await _person(session, tenant, "Bina")

@@ -283,7 +283,9 @@ TABLES: dict[str, TableClassification] = {
         "(attendance data). With a person's punches gone, an address here is tied to nobody."
     ),
     "holidays": _none("A calendar of public holidays."),
+    "project_holiday_rules": _none("Which holidays a project follows, and from when."),
     "shifts": _none("Shift definitions — timings, grace, break rules."),
+    "project_shifts": _none("Which shift a project works, and from when."),
     "rosters": _none("Roster patterns."),
     "roster_days": _none("The days of a roster pattern."),
     "leave_types": _none("Leave type definitions and their accrual rules."),

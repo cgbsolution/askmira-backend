@@ -165,8 +165,6 @@ def _project_read(
         "billable": p.billable,
         "active": p.active,
         "legal_entity_id": str(p.legal_entity_id) if p.legal_entity_id else None,
-        # Keeps its own holiday calendar from this date (Time → Setup → Holidays).
-        "own_holidays_from": p.own_holidays_from.isoformat() if p.own_holidays_from else None,
         "tasks": [_task_read(t) for t in tasks or []],
         # People on it who have not left; HR's list only.
         "headcount": headcount,
@@ -427,15 +425,27 @@ async def update_project(
     return _project_read(row)
 
 
+#: Deleted with their project, or (people, checked apart) the reason it stays.
+_GOES_WITH_PROJECT = {
+    "employees",
+    "holidays",
+    "project_holiday_rules",
+    "project_shifts",
+    "project_tasks",
+    "projects",
+}
+
+
 def _project_references() -> list[tuple[type, Any]]:
     """Every (model, column) naming a project, beyond employees and what goes
-    with the project: its tasks and its own holiday calendar."""
+    with the project: its tasks, its shifts, its own holidays and which
+    holidays it follows."""
     from app.models.base import Base
 
     found: list[tuple[type, Any]] = []
     for mapper in Base.registry.mappers:
         table = mapper.local_table
-        if table.name in ("employees", "project_tasks", "projects", "holidays"):
+        if table.name in _GOES_WITH_PROJECT:
             continue
         for column in table.columns:
             if any(

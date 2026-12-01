@@ -65,6 +65,11 @@ class ExitType(str, enum.Enum):
     DEATH = "death"
     END_OF_CONTRACT = "end_of_contract"
 
+    @property
+    def word(self) -> str:
+        """The value as people read it: the stored "absconding" reads "abscond"."""
+        return "abscond" if self is ExitType.ABSCONDING else self.value
+
 
 class ExitStatus(str, enum.Enum):
     INITIATED = "initiated"

@@ -194,7 +194,8 @@ async def list_holidays(
 ) -> list[HolidayRead]:
     """A year's holidays: yours by default, every one with `scope=all`, the
     company calendar alone with `scope=company`, a state's (with the national
-    ones) with `state_code`, or a project's calendar with `project_id`."""
+    ones) with `state_code`, or a project's calendar with `project_id` — with
+    `state_code` too, what its people in that state get."""
     return await holiday_calendar.list_holidays(
         session, user, year=year, scope=scope, state_code=state_code, project_id=project_id
     )
@@ -223,7 +224,7 @@ async def set_holiday_calendar(
     request: Request,
     year: int = Query(default_factory=_this_year, ge=2000, le=2100),
 ) -> HolidayCalendarRead:
-    """A project keeps its own holiday calendar from a date, or follows the company's."""
+    """Switch a project's national, state and own holidays on or off from a date."""
     return await holiday_calendar.set_calendar(
         session, user, project_id, payload, year=year, request=request
     )

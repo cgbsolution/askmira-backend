@@ -4,13 +4,14 @@ Which holiday applies to whom is decided once, in `holidays.holiday_applies`;
 this module only lists, edits and records opt-ins. A viewer's default list is
 their own: national holidays, their state's and their office's — a Chennai
 employee has no use for Karnataka Rajyotsava — and their project's. HR can
-widen it to a state, a project's calendar, or everything.
+widen it to a state, a project's calendar (a state of it too), or everything.
 
-Each project has a calendar: the company's holidays plus any added for the
-project, or — once it keeps its own (`Project.own_holidays_from`) — the
-project's holidays only. HR starts an own calendar with a copy of the
-company's, and copies one project's calendar to another, so a client's list is
-set up once and changed only where the client differs.
+Each project switches three kinds of holiday on or off from a date
+(`ProjectHolidayRule`): the company's national ones, its state ones and the
+project's own. State and project decide together, and with all three off the
+project's people have no holidays. HR can copy the company's holidays onto the
+project's own list as they are switched off, and one project's calendar to
+another, so a client's list is set up once and changed only where it differs.
 
 Past holidays are not edited or deleted here. Attendance and payroll may
 already have paid them; changing one is a correction to closed months, which
@@ -20,6 +21,7 @@ is not a calendar edit.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from datetime import date
 
 from fastapi import HTTPException, Request, status
@@ -29,8 +31,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import permissions
 from app.core.deps import tenant_scoped
 from app.models.audit import AuditAction
-from app.models.employee import Employee
-from app.models.leave import Holiday, LeaveRequest, OptionalHolidaySelection
+from app.models.employee import Employee, EmploymentStatus
+from app.models.leave import (
+    Holiday,
+    LeaveRequest,
+    OptionalHolidaySelection,
+    ProjectHolidayRule,
+)
 from app.models.org import LegalEntity, Location
 from app.models.timesheets import Project
 from app.models.user import User
@@ -40,13 +47,25 @@ from app.schemas.leave import (
     HolidayCopyRequest,
     HolidayCopyResult,
     HolidayCreate,
+    HolidayLayersFrom,
     HolidayRead,
     HolidayUpdate,
     OptionalHolidaysRead,
 )
 from app.services import audit
 from app.services.leave import service as core
-from app.services.leave.holidays import holiday_applies, in_project_calendar
+from app.services.leave.holidays import (
+    Layer,
+    holiday_applies,
+    holiday_layer,
+    in_project_calendar,
+    layer_on,
+    project_rules,
+    rule_on,
+)
+
+#: A project's switches, in the order they are shown.
+LAYERS: tuple[Layer, ...] = ("national", "state", "own")
 
 
 def _not_found(detail: str = "Holiday not found") -> HTTPException:
@@ -65,8 +84,14 @@ def _scope(holiday: Holiday) -> str:
     return "national"
 
 
-#: (location, its state, legal entity, project, the project's own-calendar date).
-Place = tuple[uuid.UUID | None, str | None, uuid.UUID | None, uuid.UUID | None, date | None]
+#: (location, its state, legal entity, project, the project's holiday rules).
+Place = tuple[
+    uuid.UUID | None,
+    str | None,
+    uuid.UUID | None,
+    uuid.UUID | None,
+    Sequence[ProjectHolidayRule],
+]
 
 
 async def _place(session: AsyncSession, user: User) -> Place | None:
@@ -82,17 +107,18 @@ async def _place(session: AsyncSession, user: User) -> Place | None:
                     Location.state_code,
                     Employee.legal_entity_id,
                     Employee.project_id,
-                    Project.own_holidays_from,
                 )
                 .outerjoin(Location, Location.id == Employee.location_id)
-                .outerjoin(Project, Project.id == Employee.project_id)
                 .where(Employee.id == user.employee_id),
                 Employee,
                 user,
             )
         )
     ).first()
-    return (row[0], row[1], row[2], row[3], row[4]) if row else (None, None, None, None, None)
+    if row is None:
+        return (None, None, None, None, ())
+    rules = (await project_rules(session, user)).get(row[3], []) if row[3] else []
+    return (row[0], row[1], row[2], row[3], rules)
 
 
 def _applies(holiday: Holiday, place: Place) -> bool:
@@ -103,9 +129,32 @@ def _applies(holiday: Holiday, place: Place) -> bool:
         location_id=place[0],
         legal_entity_id=place[2],
         project_id=place[3],
-        own_holidays_from=place[4],
+        rules=place[4],
         include_optional=True,
     )
+
+
+async def readable_holiday_ids(
+    session: AsyncSession, user: User, *, since: date
+) -> list[uuid.UUID]:
+    """The holidays Miraa may quote to the caller: their own calendar's.
+
+    Never another project's, nor a layer their project has switched off, and
+    for anyone but HR never another state's.
+    """
+    holidays = (
+        await session.scalars(
+            tenant_scoped(select(Holiday).where(Holiday.holiday_date >= since), Holiday, user)
+        )
+    ).all()
+    place = await _place(session, user)
+    if place is None:
+        return [h.id for h in holidays if h.project_id is None]
+    if permissions.is_hr(user):
+        return [
+            h.id for h in holidays if in_project_calendar(h, project_id=place[3], rules=place[4])
+        ]
+    return [h.id for h in holidays if _applies(h, place)]
 
 
 async def _project_names(session: AsyncSession, user: User) -> dict[uuid.UUID, str]:
@@ -184,10 +233,13 @@ async def _selected_ids(session: AsyncSession, user: User, year: int) -> set[uui
     )
 
 
-async def _project_row(session: AsyncSession, user: User, project_id: uuid.UUID) -> Project:
-    project = await session.scalar(
-        tenant_scoped(select(Project).where(Project.id == project_id), Project, user)
-    )
+async def _project_row(
+    session: AsyncSession, user: User, project_id: uuid.UUID, *, for_update: bool = False
+) -> Project:
+    stmt = select(Project).where(Project.id == project_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    project = await session.scalar(tenant_scoped(stmt, Project, user))
     if project is None:
         raise _not_found("Project not found")
     return project
@@ -207,7 +259,8 @@ async def list_holidays(
     `mine` (the default) is the caller's own calendar; `all` is every holiday in
     the workspace; `company` the company calendar alone, without any project's;
     a `state_code` is that state's list with the national ones and those of its
-    offices; a `project_id` is that project's calendar — what its people get.
+    offices; a `project_id` is that project's calendar — what its people get —
+    and with a `state_code` too, what its people in that state get.
     Reference material, but it is still nobody's business to be shown another
     state's list by default, and another project's calendar is HR's only.
     """
@@ -235,18 +288,15 @@ async def list_holidays(
                 detail="Only HR can see another project's holiday calendar.",
             )
         project = await _project_row(session, user, project_id)
+        rules = (await project_rules(session, user)).get(project.id, [])
         holidays = [
-            h
-            for h in holidays
-            if in_project_calendar(
-                h, project_id=project.id, own_holidays_from=project.own_holidays_from
-            )
+            h for h in holidays if in_project_calendar(h, project_id=project.id, rules=rules)
         ]
     elif not is_hr:
         # The company's holidays and your own project's; other projects' are
         # their people's business.
         holidays = [h for h in holidays if h.project_id is None or h.project_id == own_project]
-    if scope == "company" and project_id is None:
+    if project_id is None and (scope == "company" or (state_code and scope == "mine")):
         holidays = [h for h in holidays if h.project_id is None]
 
     rows = [
@@ -557,32 +607,36 @@ async def update_holiday(
     return await _view(session, user, holiday)
 
 
-async def _drop_opt_ins_out_of_scope(session: AsyncSession, user: User, holiday: Holiday) -> int:
-    """An optional holiday moved to another place or project: the opt-ins of
-    people it no longer covers go, so they stop counting against their quota."""
-    rows = (
-        await session.execute(
-            tenant_scoped(
-                select(
-                    OptionalHolidaySelection,
-                    Employee.location_id,
-                    Location.state_code,
-                    Employee.legal_entity_id,
-                    Employee.project_id,
-                    Project.own_holidays_from,
-                )
-                .join(Employee, Employee.id == OptionalHolidaySelection.employee_id)
-                .outerjoin(Location, Location.id == Employee.location_id)
-                .outerjoin(Project, Project.id == Employee.project_id)
-                .where(OptionalHolidaySelection.holiday_id == holiday.id),
-                OptionalHolidaySelection,
-                user,
-            )
+async def _drop_opt_ins_out_of_scope(
+    session: AsyncSession,
+    user: User,
+    holiday: Holiday,
+    *,
+    only_project: uuid.UUID | None = None,
+) -> int:
+    """An optional holiday moved to another place or project, or a project
+    switched its kind off: the opt-ins of people it no longer covers go, so
+    they stop counting against their quota."""
+    stmt = (
+        select(
+            OptionalHolidaySelection,
+            Employee.location_id,
+            Location.state_code,
+            Employee.legal_entity_id,
+            Employee.project_id,
         )
-    ).all()
+        .join(Employee, Employee.id == OptionalHolidaySelection.employee_id)
+        .outerjoin(Location, Location.id == Employee.location_id)
+        .where(OptionalHolidaySelection.holiday_id == holiday.id)
+    )
+    if only_project is not None:
+        stmt = stmt.where(Employee.project_id == only_project)
+    rows = (await session.execute(tenant_scoped(stmt, OptionalHolidaySelection, user))).all()
+    rules = await project_rules(session, user)
     dropped = 0
-    for selection, location_id, state, entity_id, project_id, own_from in rows:
-        if not _applies(holiday, (location_id, state, entity_id, project_id, own_from)):
+    for selection, location_id, state, entity_id, project_id in rows:
+        place = (location_id, state, entity_id, project_id, rules.get(project_id, []))
+        if not _applies(holiday, place):
             await session.delete(selection)
             dropped += 1
     return dropped
@@ -649,9 +703,33 @@ async def _year_holidays(session: AsyncSession, user: User, years: set[int]) -> 
     )
 
 
+async def _without_location(session: AsyncSession, user: User) -> dict[uuid.UUID | None, int]:
+    """People with no work location, by project, who have not left."""
+    rows = await session.execute(
+        tenant_scoped(
+            select(Employee.project_id, func.count(Employee.id))
+            .where(
+                Employee.location_id.is_(None),
+                Employee.deleted_at.is_(None),
+                Employee.status != EmploymentStatus.EXITED,
+            )
+            .group_by(Employee.project_id),
+            Employee,
+            user,
+        )
+    )
+    return {project_id: count for project_id, count in rows.all()}
+
+
 def _calendar_read(
-    project: Project, holidays: list[Holiday], headcount: int
+    project: Project,
+    holidays: list[Holiday],
+    headcount: int,
+    rules: Sequence[ProjectHolidayRule],
+    without_location: int,
 ) -> HolidayCalendarRead:
+    today = core.local_today()
+    now = rule_on(rules, today)
     return HolidayCalendarRead(
         project_id=project.id,
         code=project.code,
@@ -660,13 +738,23 @@ def _calendar_read(
         active=project.active,
         legal_entity_id=project.legal_entity_id,
         headcount=headcount,
-        own_holidays_from=project.own_holidays_from,
-        holiday_count=sum(
-            1
-            for h in holidays
-            if in_project_calendar(
-                h, project_id=project.id, own_holidays_from=project.own_holidays_from
+        national=layer_on(now, "national"),
+        state=layer_on(now, "state"),
+        own=layer_on(now, "own"),
+        since=now.effective_from if now else None,
+        upcoming=[
+            HolidayLayersFrom(
+                effective_from=rule.effective_from,
+                national=rule.national_on,
+                state=rule.state_on,
+                own=rule.own_on,
             )
+            for rule in reversed(rules)
+            if rule.effective_from > today
+        ],
+        without_location=without_location,
+        holiday_count=sum(
+            1 for h in holidays if in_project_calendar(h, project_id=project.id, rules=rules)
         ),
         own_count=sum(1 for h in holidays if h.project_id == project.id),
     )
@@ -678,7 +766,7 @@ async def list_calendars(
     """The company calendar and each project's, with what each holds in the year.
 
     A closed project is listed only while somebody is still on it or it still
-    has a calendar of its own.
+    has holidays of its own.
     """
     from app.services.timesheets import project_headcounts
 
@@ -687,15 +775,25 @@ async def list_calendars(
         await session.scalars(tenant_scoped(select(Project).order_by(Project.code), Project, user))
     ).all()
     counts = await project_headcounts(session, user)
+    rules = await project_rules(session, user)
+    unplaced = await _without_location(session, user)
     calendars = [
         HolidayCalendarRead(
             name="Company calendar",
+            own=False,
+            without_location=sum(unplaced.values()),
             holiday_count=sum(1 for h in holidays if h.project_id is None),
         )
     ]
     for project in projects:
-        read = _calendar_read(project, holidays, counts.get(project.id, 0))
-        if project.active or read.headcount or read.own_count or project.own_holidays_from:
+        read = _calendar_read(
+            project,
+            holidays,
+            counts.get(project.id, 0),
+            rules.get(project.id, []),
+            unplaced.get(project.id, 0),
+        )
+        if project.active or read.headcount or read.own_count:
             calendars.append(read)
     return calendars
 
@@ -711,18 +809,17 @@ async def _copy_into(
 ) -> HolidayCopyResult:
     """Copy holidays onto a project's calendar, skipping what it already has.
 
-    "Already has" is what the project's people already get on that date for
-    that place — its own holidays and, unless it keeps its own calendar, the
-    company's. Past dates are skipped: attendance and payroll may already
-    reflect them. One audit row per holiday added, in the caller's transaction.
+    "Already has" is what is on its own list, or what its people already get
+    from the company, on that date for that place. Past dates are skipped:
+    attendance and payroll may already reflect them. One audit row per holiday
+    added, in the caller's transaction.
     """
     existing = await _year_holidays(session, user, {h.year for h in sources})
+    rules = (await project_rules(session, user)).get(project.id, [])
     taken = {
         (h.holiday_date, h.state_code, h.location_id, h.legal_entity_id)
         for h in existing
-        if in_project_calendar(
-            h, project_id=project.id, own_holidays_from=project.own_holidays_from
-        )
+        if h.project_id == project.id or in_project_calendar(h, project_id=project.id, rules=rules)
     }
     copied = already = past = other = 0
     for source in sorted(sources, key=lambda h: h.holiday_date):
@@ -784,54 +881,103 @@ async def set_calendar(
     year: int,
     request: Request | None = None,
 ) -> HolidayCalendarRead:
-    """Let a project keep its own holiday calendar from a date, or follow the
-    company's again.
+    """Switch a project's national, state and own holidays on or off from a date.
 
-    From the date on, the company's holidays stop applying to the project's
-    people; before it they still do. The date is today or later — a past day
-    has been worked out, and perhaps paid, with the company's holidays.
-    Turning it on can start the calendar with the company's holidays from that
-    date, so HR then changes only what the client does differently.
+    Only the switches given change; the rest keep what they are on that date.
+    Holidays before the date are untouched. It is today or later, because a
+    past day has been worked out and perhaps paid, and never inside a locked
+    period. Changes planned after it are replaced. The company holidays this
+    switches off can be copied onto the project's own list, so HR then changes
+    only what the client does differently.
     """
+    from app.services.attendance import service as attendance_service
     from app.services.timesheets import project_headcounts
 
-    project = await _project_row(session, user, project_id)
+    # Two changes to one project take turns, each starting from the other.
+    project = await _project_row(session, user, project_id, for_update=True)
+    start = payload.effective_from
     today = core.local_today()
-    before = project.own_holidays_from
-    after = payload.own_holidays_from
-    if after is not None and after != before and after < today:
+    if start < today:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=(
                 "Choose today or a later date. Days already passed were worked out with the "
-                "company's holidays."
+                "holidays they had."
             ),
         )
-    if after is not None and before is not None and after != before and before < today:
-        raise _conflict(
-            f"{project.name} has kept its own calendar since {before:%d %b %Y}, and the days "
-            "since were worked out with it. Keep the date, or switch back to the company "
-            "calendar."
+    rules = (await project_rules(session, user)).get(project.id, [])
+    replaced = [rule for rule in rules if rule.effective_from >= start]
+    kept = [rule for rule in rules if rule.effective_from < start]
+    before = kept[0] if kept else None
+    on_the_day = rule_on(rules, start)
+    asked = {"national": payload.national, "state": payload.state, "own": payload.own}
+    was = {layer: layer_on(on_the_day, layer) for layer in LAYERS}
+    layers = {layer: was[layer] if asked[layer] is None else asked[layer] for layer in LAYERS}
+    if payload.copy_company_holidays and not layers["own"]:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Copied holidays need the project's own holidays switched on.",
         )
-    project.own_holidays_from = after
+    unchanged = all(layers[layer] == layer_on(before, layer) for layer in LAYERS)
+
     result: HolidayCopyResult | None = None
-    if after is not None and payload.copy_company_holidays:
-        company = (
+    if replaced or not unchanged or payload.copy_company_holidays:
+        await attendance_service.require_open_from(session, user, start)
+        for rule in replaced:
+            await session.delete(rule)
+        await session.flush()
+        if not unchanged:
+            session.add(
+                ProjectHolidayRule(
+                    tenant_id=user.tenant_id,
+                    project_id=project.id,
+                    effective_from=start,
+                    national_on=layers["national"],
+                    state_on=layers["state"],
+                    own_on=layers["own"],
+                )
+            )
+            await session.flush()
+        if payload.copy_company_holidays:
+            company = (
+                await session.scalars(
+                    tenant_scoped(
+                        select(Holiday).where(
+                            Holiday.project_id.is_(None), Holiday.holiday_date >= start
+                        ),
+                        Holiday,
+                        user,
+                    )
+                )
+            ).all()
+            result = await _copy_into(
+                session,
+                user,
+                project,
+                [h for h in company if was[holiday_layer(h)] and not layers[holiday_layer(h)]],
+                today=today,
+                request=request,
+            )
+
+    if replaced or not unchanged or (result is not None and result.copied):
+        # Choices of optional holidays its people no longer get are given back.
+        optional = (
             await session.scalars(
                 tenant_scoped(
                     select(Holiday).where(
-                        Holiday.project_id.is_(None), Holiday.holiday_date >= after
+                        Holiday.is_optional.is_(True), Holiday.holiday_date >= start
                     ),
                     Holiday,
                     user,
                 )
             )
         ).all()
-        result = await _copy_into(
-            session, user, project, list(company), today=today, request=request
-        )
-
-    if after != before or (result is not None and result.copied):
+        dropped = 0
+        for holiday in optional:
+            dropped += await _drop_opt_ins_out_of_scope(
+                session, user, holiday, only_project=project.id
+            )
+        names = ["project" if layer == "own" else layer for layer in LAYERS if layers[layer]]
         await audit.record(
             session,
             tenant_id=user.tenant_id,
@@ -840,24 +986,27 @@ async def set_calendar(
             entity_id=project.id,
             actor=user,
             changes={
-                "own_holidays_from": [
-                    before.isoformat() if before else None,
-                    after.isoformat() if after else None,
-                ],
+                "holidays": layers,
+                "effective_from": start.isoformat(),
+                "replaced": [rule.effective_from.isoformat() for rule in replaced],
                 "company_holidays_copied": result.copied if result else 0,
+                "opt_ins_dropped": dropped,
             },
             summary=(
-                f"{project.name} keeps its own holiday calendar from {after}"
-                if after is not None
-                else f"{project.name} follows the company holiday calendar again"
+                f"{project.name} gets {', '.join(names)} holidays from {start}"
+                if names
+                else f"{project.name} gets no holidays from {start}"
             ),
             request=request,
         )
         await session.commit()
-        await session.refresh(project)
     counts = await project_headcounts(session, user)
     read = _calendar_read(
-        project, await _year_holidays(session, user, {year}), counts.get(project.id, 0)
+        project,
+        await _year_holidays(session, user, {year}),
+        counts.get(project.id, 0),
+        (await project_rules(session, user)).get(project.id, []),
+        (await _without_location(session, user)).get(project.id, 0),
     )
     read.copied = result
     return read
@@ -883,13 +1032,8 @@ async def copy_holidays(
         sources = [h for h in holidays if h.project_id is None]
     else:
         source = await _project_row(session, user, payload.from_project_id)
-        sources = [
-            h
-            for h in holidays
-            if in_project_calendar(
-                h, project_id=source.id, own_holidays_from=source.own_holidays_from
-            )
-        ]
+        rules = (await project_rules(session, user)).get(source.id, [])
+        sources = [h for h in holidays if in_project_calendar(h, project_id=source.id, rules=rules)]
     result = await _copy_into(
         session, user, target, sources, today=core.local_today(), request=request
     )
@@ -1058,6 +1202,7 @@ __all__ = [
     "list_calendars",
     "list_holidays",
     "optional_holidays",
+    "readable_holiday_ids",
     "select_optional",
     "set_calendar",
     "update_holiday",

@@ -388,7 +388,7 @@ _STANDARD: tuple[_Section, ...] = (
             _Column(
                 "status",
                 "Status",
-                lambda c, p: "Absconding"
+                lambda c, p: "Abscond"
                 if p.employee.exit_type == "absconding"
                 else _label(_STATUS, p.employee.status),
             ),

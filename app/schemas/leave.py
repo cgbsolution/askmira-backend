@@ -199,8 +199,23 @@ class HolidayCopyResult(BaseModel):
     other_company: int
 
 
-class HolidayCalendarRead(BaseModel):
-    """One holiday calendar: the company's, or a project's."""
+class HolidayLayers(BaseModel):
+    """Which holidays a project's people get."""
+
+    #: The company's holidays with no state or office.
+    national: bool = True
+    #: The company's holidays for the state or office each person works in.
+    state: bool = True
+    #: The holidays added for this project.
+    own: bool = True
+
+
+class HolidayLayersFrom(HolidayLayers):
+    effective_from: date
+
+
+class HolidayCalendarRead(HolidayLayers):
+    """One holiday calendar: the company's, or a project's, with what is on today."""
 
     #: Null for the company calendar.
     project_id: uuid.UUID | None = None
@@ -212,26 +227,38 @@ class HolidayCalendarRead(BaseModel):
     legal_entity_id: uuid.UUID | None = None
     #: People on the project who have not left; null for the company calendar.
     headcount: int | None = None
-    #: The project keeps its own calendar from this date; null when it follows
-    #: the company's (plus any holidays of its own).
-    own_holidays_from: date | None = None
+    #: When today's switches were set; null when they never were (all on).
+    since: date | None = None
+    #: Changes still to come, the earliest first.
+    upcoming: list[HolidayLayersFrom] = Field(default_factory=list)
+    #: People on it (the whole workspace, for the company calendar) with no
+    #: work location. They get no state holidays: the state comes from it.
+    without_location: int = 0
     #: Holidays on this calendar in the year asked for, the company's included
     #: where they apply.
     holiday_count: int = 0
     #: Of those, the ones added for this project only.
     own_count: int = 0
-    #: After a save that started the calendar with the company's holidays.
+    #: After a save that copied company holidays onto the project's own list.
     copied: HolidayCopyResult | None = None
 
 
 class HolidayCalendarUpdate(BaseModel):
+    """The switches to change, from a date. Anything planned after it goes.
+
+    One left out keeps what it is on that date, so two changes made close
+    together, or by two people, never undo each other.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
-    #: From this date the project keeps its own calendar; null to follow the
-    #: company's again. Today or later: a past day has already been worked out.
-    own_holidays_from: date | None = None
-    #: Turning the own calendar on: start it with the company's holidays from
-    #: that date, so HR only changes what the client does differently.
+    national: bool | None = None
+    state: bool | None = None
+    own: bool | None = None
+    #: Today or later: a past day has already been worked out.
+    effective_from: date
+    #: Copy the company holidays being switched off onto the project's own
+    #: list, so HR only changes what the client does differently.
     copy_company_holidays: bool = False
 
 

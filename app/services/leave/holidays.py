@@ -14,48 +14,101 @@ who opted in to it (`OptionalHolidaySelection`), and only where it would
 otherwise apply to them.
 
 Projects have calendars too. A holiday that names a project applies only to
-the people on it. A project that keeps its own calendar
-(`Project.own_holidays_from`) drops the company's holidays from that date:
-its people then have the project's holidays only. The company's holidays
-before that date still apply, so a month already worked out is unchanged.
+the people on it. Each project can also switch off, from a date, the national
+holidays, the state ones (a state's or an office's) or its own
+(`ProjectHolidayRule`): state and project together decide what its people get.
+Holidays before that date are untouched, so a month already worked out is
+unchanged.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import date
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import tenant_scoped
 from app.models.employee import Employee
-from app.models.leave import Holiday, OptionalHolidaySelection
+from app.models.leave import Holiday, OptionalHolidaySelection, ProjectHolidayRule
 from app.models.org import Location
-from app.models.timesheets import Project
 from app.models.user import User
 
 __all__ = [
+    "Layer",
     "holiday_applies",
+    "holiday_layer",
     "holiday_records_for_employees",
     "holidays_for_employees",
     "in_project_calendar",
+    "layer_on",
+    "project_rules",
+    "rule_on",
 ]
+
+#: The three kinds of holiday a project switches on and off.
+Layer = Literal["national", "state", "own"]
+
+
+def holiday_layer(holiday: Holiday) -> Layer:
+    """Which of a project's switches a holiday answers to. An office's holiday
+    goes with the state ones: both follow where the person works."""
+    if holiday.project_id is not None:
+        return "own"
+    if holiday.state_code is not None or holiday.location_id is not None:
+        return "state"
+    return "national"
+
+
+def rule_on(rules: Sequence[ProjectHolidayRule], day: date) -> ProjectHolidayRule | None:
+    """The rule in force on a day; `rules` come latest start first."""
+    return next((rule for rule in rules if rule.effective_from <= day), None)
+
+
+def layer_on(rule: ProjectHolidayRule | None, layer: Layer) -> bool:
+    """Whether a layer is on; a project with no rule has all three."""
+    if rule is None:
+        return True
+    return {"national": rule.national_on, "state": rule.state_on, "own": rule.own_on}[layer]
+
+
+async def project_rules(
+    session: AsyncSession, user: User
+) -> dict[uuid.UUID, list[ProjectHolidayRule]]:
+    """Every project's holiday switches over time, the latest start first."""
+    rules: dict[uuid.UUID, list[ProjectHolidayRule]] = {}
+    for rule in (
+        await session.scalars(
+            tenant_scoped(
+                select(ProjectHolidayRule).order_by(ProjectHolidayRule.effective_from.desc()),
+                ProjectHolidayRule,
+                user,
+            )
+        )
+    ).all():
+        rules.setdefault(rule.project_id, []).append(rule)
+    return rules
 
 
 def in_project_calendar(
-    holiday: Holiday, *, project_id: uuid.UUID | None, own_holidays_from: date | None
+    holiday: Holiday,
+    *,
+    project_id: uuid.UUID | None,
+    rules: Sequence[ProjectHolidayRule] = (),
 ) -> bool:
     """Whether a holiday is on the calendar of the people of this project (or of
     nobody's project, with `project_id` None).
 
-    A project's own holidays are; another project's never are; the company's
-    are, unless the project keeps its own calendar from on or before that day.
+    Another project's holidays never are. The rest are, unless the project had
+    switched their layer off by that day.
     """
-    if holiday.project_id is not None:
-        return holiday.project_id == project_id
-    return own_holidays_from is None or holiday.holiday_date < own_holidays_from
+    if holiday.project_id is not None and holiday.project_id != project_id:
+        return False
+    return layer_on(rule_on(rules, holiday.holiday_date), holiday_layer(holiday))
 
 
 def holiday_applies(
@@ -65,7 +118,7 @@ def holiday_applies(
     location_id: uuid.UUID | None,
     legal_entity_id: uuid.UUID | None = None,
     project_id: uuid.UUID | None = None,
-    own_holidays_from: date | None = None,
+    rules: Sequence[ProjectHolidayRule] = (),
     include_optional: bool = False,
 ) -> bool:
     """Whether a holiday covers someone at this state and location, on this project.
@@ -76,7 +129,7 @@ def holiday_applies(
     """
     if holiday.is_optional and not include_optional:
         return False
-    if not in_project_calendar(holiday, project_id=project_id, own_holidays_from=own_holidays_from):
+    if not in_project_calendar(holiday, project_id=project_id, rules=rules):
         return False
     if holiday.legal_entity_id is not None and holiday.legal_entity_id != legal_entity_id:
         return False
@@ -112,8 +165,9 @@ async def holiday_records_for_employees(
     """Holidays per employee over a date range, as `{id: {date: Holiday}}`.
 
     Mandatory holidays for their place and company, plus the optional ones
-    they opted in to. Three queries regardless of headcount: the employees'
-    places, the tenant's holidays in the range, and the opt-ins in the range.
+    they opted in to. Four queries regardless of headcount: the employees'
+    places, the projects' rules, the tenant's holidays in the range, and the
+    opt-ins in the range.
     Where two holidays fall on one date for someone, a paid one wins: the day
     is never less paid because a second calendar also lists it.
     """
@@ -129,16 +183,15 @@ async def holiday_records_for_employees(
                     Location.state_code,
                     Employee.legal_entity_id,
                     Employee.project_id,
-                    Project.own_holidays_from,
                 )
                 .outerjoin(Location, Location.id == Employee.location_id)
-                .outerjoin(Project, Project.id == Employee.project_id)
                 .where(Employee.id.in_(employee_ids)),
                 Employee,
                 user,
             )
         )
     ).all()
+    all_rules = await project_rules(session, user)
 
     holidays = (
         await session.scalars(
@@ -177,7 +230,8 @@ async def holiday_records_for_employees(
         }
 
     result: dict[uuid.UUID, dict[date, Holiday]] = defaultdict(dict)
-    for employee_id, location_id, state_code, legal_entity_id, project_id, own_from in places:
+    for employee_id, location_id, state_code, legal_entity_id, project_id in places:
+        rules = all_rules.get(project_id, []) if project_id else []
         for holiday in holidays:
             if holiday.is_optional:
                 applies = (employee_id, holiday.id) in chosen and holiday_applies(
@@ -186,7 +240,7 @@ async def holiday_records_for_employees(
                     location_id=location_id,
                     legal_entity_id=legal_entity_id,
                     project_id=project_id,
-                    own_holidays_from=own_from,
+                    rules=rules,
                     include_optional=True,
                 )
             else:
@@ -196,7 +250,7 @@ async def holiday_records_for_employees(
                     location_id=location_id,
                     legal_entity_id=legal_entity_id,
                     project_id=project_id,
-                    own_holidays_from=own_from,
+                    rules=rules,
                 )
             if not applies:
                 continue

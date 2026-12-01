@@ -64,6 +64,7 @@ from app.models.attendance import (
     AttendanceRegularisation,
     AttendanceStatus,
     FieldVisit,
+    ProjectShift,
     PunchAddress,
     PunchDirection,
     PunchSource,
@@ -429,6 +430,7 @@ from app.models.leave import (
     LeaveRequestStatus,
     LeaveType,
     OptionalHolidaySelection,
+    ProjectHolidayRule,
 )
 from app.models.letter_acknowledgement import LetterAcknowledgement
 from app.models.lifecycle import (
@@ -1097,6 +1099,8 @@ __all__ = [
     "ProfileChangeRequest",
     "ProfileChangeStatus",
     "Project",
+    "ProjectHolidayRule",
+    "ProjectShift",
     "ProjectTask",
     "PromotionRecord",
     "PromptInjectionAttempt",

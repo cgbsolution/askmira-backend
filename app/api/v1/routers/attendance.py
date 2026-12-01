@@ -55,6 +55,8 @@ from app.schemas.attendance import (
     LockRead,
     LockRequest,
     MyAttendancePeriod,
+    ProjectShiftRead,
+    ProjectShiftSet,
     PunchCreate,
     PunchImportRequest,
     PunchImportResult,
@@ -838,6 +840,35 @@ async def update_roster(
     return RosterRead.model_validate(
         await setup.update_roster(session, user, roster_id, payload, request)
     )
+
+
+# ── Project shifts ──────────────────────────────────────────────────────────
+
+
+@router.get(
+    "/project-shifts",
+    response_model=list[ProjectShiftRead],
+    dependencies=[Depends(require_roles(*HR_ROLES))],
+)
+async def list_project_shifts(user: CurrentUser, session: DbSession) -> list[ProjectShiftRead]:
+    """Each project's shift: past, current and scheduled."""
+    return await setup.list_project_shifts(session, user)
+
+
+@router.put(
+    "/project-shifts/{project_id}",
+    response_model=ProjectShiftRead,
+    dependencies=[Depends(require_roles(*HR_ROLES))],
+)
+async def set_project_shift(
+    project_id: uuid.UUID,
+    payload: ProjectShiftSet,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> ProjectShiftRead:
+    """The shift everyone on a project works from a date, or the company's again."""
+    return await setup.set_project_shift(session, user, project_id, payload, request)
 
 
 # ── Assignments ─────────────────────────────────────────────────────────────

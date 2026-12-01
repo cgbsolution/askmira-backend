@@ -639,7 +639,7 @@ async def update_employee(
     for key in _NOT_NULL:
         if key in changes and changes[key] is None:
             raise _unprocessable(f"'{key}' cannot be cleared.")
-    # Marking somebody Exited (or Absconding) here is HR recording that they have
+    # Marking somebody Exited (or Abscond) here is HR recording that they have
     # gone, at once. Clearance and the settlement, where needed, stay under
     # People > Exits; the login goes now, as it does when an exit revokes access.
     final_status = changes.get("status", employee.status)
@@ -732,7 +732,7 @@ async def update_employee(
         diff["logins_deactivated"] = {"from": "0", "to": str(len(accounts))}
         summary = (
             f"Marked {employee.employee_code} as "
-            f"{'absconding' if employee.exit_type == 'absconding' else 'exited'} "
+            f"{'abscond' if employee.exit_type == 'absconding' else 'exited'} "
             f"(last working day {employee.date_of_exit})"
         )
     elif returning:

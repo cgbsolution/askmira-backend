@@ -99,6 +99,8 @@ def test_dates_read_as_excel_serials_text_and_dates():
         ("Inactive", "left"),
         ("Withdrawn", "left"),
         ("Suspended", "left"),
+        ("Abscond", "left"),
+        ("Absconding", "left"),
         ("On Notice", "on_notice"),
         (None, None),
     ],

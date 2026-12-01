@@ -527,6 +527,11 @@ def _filter_expression(
     return comparison(f.value)
 
 
+def _enum_word(item: enum.Enum) -> str:
+    """A member as reports word it: its own `word` where it has one, else its value."""
+    return str(getattr(item, "word", item.value))
+
+
 def _enum_values(f: Filter, spec: Field, expression: ColumnElement) -> Filter:
     """An enum column compares against its members: "Approved", "approved" and
     "APPROVED" all mean the one member, and anything else is refused by name."""
@@ -539,11 +544,11 @@ def _enum_values(f: Filter, spec: Field, expression: ColumnElement) -> Filter:
             return value
         wanted = str(value).strip().lower().replace(" ", "_")
         for item in enum_class:
-            if wanted in (str(item.value).lower(), item.name.lower()):
+            if wanted in (str(item.value).lower(), item.name.lower(), _enum_word(item)):
                 return item
         raise CompileError(
             f"'{value}' is not a {spec.display_name.lower()} here. Choose from: "
-            f"{', '.join(str(item.value) for item in enum_class)}."
+            f"{', '.join(_enum_word(item) for item in enum_class)}."
         )
 
     return Filter(
@@ -836,5 +841,5 @@ def serialise_value(value: Any) -> Any:
     if isinstance(value, uuid.UUID):
         return str(value)
     if isinstance(value, enum.Enum):
-        return value.value
+        return getattr(value, "word", value.value)
     return value

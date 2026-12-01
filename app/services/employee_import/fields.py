@@ -731,6 +731,7 @@ _STATUS = {
     "withdrawn": "left",
     "resigned": "left",
     "terminated": "left",
+    "abscond": "left",
     "absconded": "left",
     "absconding": "left",
     "left": "left",

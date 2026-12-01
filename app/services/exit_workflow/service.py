@@ -244,7 +244,7 @@ async def open_exit(
         entity_id=record.id,
         summary=(
             f"{'Resignation submitted by' if initiated_by_employee else 'Opened a'} "
-            f"{'' if initiated_by_employee else exit_type.value + ' exit for '}"
+            f"{'' if initiated_by_employee else exit_type.word + ' exit for '}"
             f"{employee.employee_code} from "
             f"{resignation_date}"
             f"{f', {shortfall} day(s) of notice short' if shortfall else ''}"

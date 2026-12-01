@@ -330,6 +330,8 @@ class ShiftBrief(BaseModel):
     is_night_shift: bool
     weekly_off_days: list[int]
     alternate_off_weeks: dict[str, list[int]] = Field(default_factory=dict)
+    #: Single dates off or working whatever the pattern says.
+    calendar_days: dict[date, Literal["off", "working"]] = Field(default_factory=dict)
 
 
 class CalendarHoliday(BaseModel):
@@ -686,6 +688,10 @@ def _check_alternate_weeks(value: dict[str, list[int]]) -> dict[str, list[int]]:
     return cleaned
 
 
+#: What HR decided for one date on a shift's calendar.
+CalendarDay = Literal["off", "working"]
+
+
 class ShiftBase(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     start_time: time
@@ -699,6 +705,9 @@ class ShiftBase(BaseModel):
     weekly_off_days: list[int] = Field(default_factory=list, max_length=7)
     #: Off only in some weeks: `{"6": [2, 4]}` is 2nd and 4th Saturday off.
     alternate_off_weeks: dict[str, list[int]] = Field(default_factory=dict, max_length=7)
+    #: Single dates decided on the calendar, over the pattern above. Left out
+    #: of an update, the calendar stays as it is.
+    calendar_days: dict[date, CalendarDay] = Field(default_factory=dict, max_length=1500)
     #: A per-day differential for working this shift, paid by payroll.
     allowance_per_day: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
     allowance_name: str | None = Field(default=None, max_length=128)
@@ -763,6 +772,7 @@ class ShiftRead(BaseModel):
     is_night_shift: bool
     weekly_off_days: list[int]
     alternate_off_weeks: dict[str, list[int]] = Field(default_factory=dict)
+    calendar_days: dict[date, CalendarDay] = Field(default_factory=dict)
     active: bool
     is_default: bool = False
     allowance_per_day: Decimal | None = None
@@ -771,6 +781,34 @@ class ShiftRead(BaseModel):
     required_course_ids: list[uuid.UUID] = Field(default_factory=list)
     location_id: uuid.UUID | None = None
     work_area: str | None = None
+
+
+class ProjectShiftSet(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    #: Null: back to the company's work week from the date.
+    shift_id: uuid.UUID | None = None
+    effective_from: date
+
+
+class ProjectShiftStep(BaseModel):
+    """What a project's people work from a date, until the next step."""
+
+    effective_from: date
+    #: Null: the company's work week.
+    shift_id: uuid.UUID | None
+
+
+class ProjectShiftRead(BaseModel):
+    project_id: uuid.UUID
+    code: str
+    name: str
+    active: bool
+    #: People on it who have not left.
+    headcount: int
+    #: Past, current and scheduled, the latest start first. Empty: never set,
+    #: so its people follow their company's work week.
+    steps: list[ProjectShiftStep] = Field(default_factory=list)
 
 
 # ── Rosters ─────────────────────────────────────────────────────────────────

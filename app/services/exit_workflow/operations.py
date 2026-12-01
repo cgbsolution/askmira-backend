@@ -1387,7 +1387,7 @@ async def issue_statement(
         total_recoveries=_amount(settlement.total_recoveries),
         net_amount=net,
         separation=(
-            f"{record.exit_type.value.replace('_', ' ').capitalize()}; resigned "
+            f"{record.exit_type.word.replace('_', ' ').capitalize()}; resigned "
             f"{record.resignation_date:%d %B %Y}"
             + (f"; last working day {last_day:%d %B %Y}" if last_day else "")
         ),

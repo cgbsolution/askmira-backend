@@ -32,6 +32,7 @@ from app.models.attendance import (
     AttendancePunch,
     AttendanceRegularisation,
     AttendanceStatus,
+    ProjectShift,
     PunchDirection,
     PunchSource,
     RegularisationKind,
@@ -183,8 +184,8 @@ class ShiftPlan:
     shift: Shift | None
     # A roster rotation day with no shift: a week off.
     roster_week_off: bool = False
-    # Nothing was assigned; the legal entity's or the workspace's default
-    # shift applies.
+    # Nothing was assigned to the person; their project's, their legal
+    # entity's or the workspace's shift applies.
     from_default: bool = False
 
     def is_off(self, day: date) -> bool:
@@ -196,8 +197,9 @@ class ShiftResolver:
     """Which shift is in force for each employee on each date, loaded in bulk.
 
     Resolution order: a direct shift assignment (the most specific statement
-    of intent), then a roster rotation, then the work week of the employee's
-    legal entity, then the workspace's default shift. A handful of queries for
+    of intent), then a roster rotation, then the shift of the employee's
+    project on that date, then the work week of their legal entity, then the
+    workspace's default shift. A handful of queries for
     any number of employees and days — resolving per employee-day is what made
     a month's recompute time out.
     """
@@ -208,10 +210,13 @@ class ShiftResolver:
         rosters: dict[uuid.UUID, list[RosterAssignment]],
         default_shift: Shift | None,
         entity_shifts: dict[uuid.UUID, Shift] | None = None,
+        project_shifts: dict[uuid.UUID, list[ProjectShift]] | None = None,
     ) -> None:
         self._assignments = assignments
         self._rosters = rosters
         self.default_shift = default_shift
+        # Employee id to their project's shifts, the latest start first.
+        self._project_shifts = project_shifts or {}
         # Employee id to their legal entity's work week, where it has one.
         self._entity_shifts = entity_shifts or {}
 
@@ -267,7 +272,8 @@ class ShiftResolver:
                 rosters.setdefault(row.employee_id, []).append(row)
         default_shift = await default_shift_for(session, user)
         entity_shifts = await _entity_shifts_for(session, user, employee_ids)
-        return cls(assignments, rosters, default_shift, entity_shifts)
+        project_shifts = await _project_shifts_for(session, user, employee_ids, end)
+        return cls(assignments, rosters, default_shift, entity_shifts, project_shifts)
 
     def resolve(self, employee_id: uuid.UUID, on_date: date) -> ShiftPlan:
         for assignment in self._assignments.get(employee_id, []):
@@ -292,12 +298,53 @@ class ShiftResolver:
                     return ShiftPlan(shift=None, roster_week_off=True)
                 return ShiftPlan(shift=day.shift)
 
+        for project_shift in self._project_shifts.get(employee_id, []):
+            if project_shift.effective_from <= on_date:
+                if project_shift.shift is not None:
+                    return ShiftPlan(shift=project_shift.shift, from_default=True)
+                break  # Back to the company's work week from that day.
+
         entity_shift = self._entity_shifts.get(employee_id)
         if entity_shift is not None:
             return ShiftPlan(shift=entity_shift, from_default=True)
         if self.default_shift is not None:
             return ShiftPlan(shift=self.default_shift, from_default=True)
         return ShiftPlan(shift=None)
+
+
+async def _project_shifts_for(
+    session: AsyncSession, user: User, employee_ids: list[uuid.UUID], end: date
+) -> dict[uuid.UUID, list[ProjectShift]]:
+    """Each employee's project's shifts that start by `end`, the latest first."""
+    if not employee_ids:
+        return {}
+    by_project: dict[uuid.UUID, list[ProjectShift]] = {}
+    for row in (
+        await session.scalars(
+            tenant_scoped(
+                select(ProjectShift)
+                .where(ProjectShift.effective_from <= end)
+                .order_by(ProjectShift.effective_from.desc()),
+                ProjectShift,
+                user,
+            )
+        )
+    ).all():
+        by_project.setdefault(row.project_id, []).append(row)
+    if not by_project:
+        return {}
+    people = (
+        await session.execute(
+            tenant_scoped(
+                select(Employee.id, Employee.project_id).where(
+                    Employee.id.in_(employee_ids), Employee.project_id.in_(by_project)
+                ),
+                Employee,
+                user,
+            )
+        )
+    ).all()
+    return {employee_id: by_project[project_id] for employee_id, project_id in people}
 
 
 async def _entity_shifts_for(
@@ -733,6 +780,27 @@ async def _any_lock_overlapping(
             user,
         )
     )
+
+
+async def require_open_from(session: AsyncSession, user: User, start: date) -> None:
+    """Refuse a change that takes effect on `start` and reaches a locked day."""
+    last_locked = await session.scalar(
+        tenant_scoped(
+            select(func.max(AttendancePeriodLock.period_end)).where(
+                AttendancePeriodLock.unlocked_at.is_(None)
+            ),
+            AttendancePeriodLock,
+            user,
+        )
+    )
+    if last_locked is not None and start <= last_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Attendance is locked up to {last_locked:%d %b %Y}. Choose "
+                f"{last_locked + timedelta(days=1):%d %b %Y} or later."
+            ),
+        )
 
 
 def _unjudged(row: AttendanceDay) -> bool:

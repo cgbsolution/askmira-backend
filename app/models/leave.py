@@ -319,6 +319,35 @@ class Holiday(Base, UUIDMixin, TenantMixin, TimestampMixin):
     )
 
 
+class ProjectHolidayRule(Base, UUIDMixin, TenantMixin, TimestampMixin):
+    """Which holidays a project's people get, from a date.
+
+    Three switches: the company's national holidays (no state or office), its
+    state holidays (a state's or an office's, by each person's work location)
+    and the project's own. All off means no holidays. The rule for a holiday is
+    the latest one started by its date, and a project with none has all three
+    on. A rule that has started is never edited, so past holidays stand.
+    """
+
+    __tablename__ = "project_holiday_rules"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "project_id", "effective_from", name="uq_project_holiday_rules_from"
+        ),
+    )
+
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE", name="fk_project_holiday_rules_project_id"),
+        nullable=False,
+        index=True,
+    )
+    effective_from: Mapped[date] = mapped_column(Date, nullable=False)
+    national_on: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    state_on: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    own_on: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
 class OptionalHolidaySelection(Base, UUIDMixin, TenantMixin, TimestampMixin):
     """An employee opting in to an optional (restricted) holiday.
 
