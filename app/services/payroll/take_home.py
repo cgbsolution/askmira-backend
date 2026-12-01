@@ -26,6 +26,7 @@ from app.models.payroll import ComponentType, EmployeeSalary
 from app.models.user import User
 from app.schemas.payroll import TakeHomeLineRead, TakeHomeRead
 from app.services.documents.indian_numbers import format_inr
+from app.services.payroll.templates import EmployerPfInCtc, employer_pf_in_ctc
 
 __all__ = ["MonthUnavailableError", "one_month", "take_home"]
 
@@ -172,6 +173,19 @@ async def take_home(
             employer_side[line.code] = row(
                 line.code, _EMPLOYER_STATUTORY[line.code], amount, line.basis
             )
+    # The CTC holds the admin and EDLI charges too; payroll's line is the
+    # contribution alone, which is what the PF return files.
+    in_ctc = employer_pf_in_ctc(salary, Decimal(month.pf_employer))
+    if in_ctc is not None and (contributed := employer_side.get("PF_EMPLOYER")) is not None:
+        employer_side["PF_EMPLOYER"] = contributed.model_copy(
+            update={
+                "monthly": in_ctc.monthly.quantize(_CENT),
+                "annual": (in_ctc.monthly * TWELVE).quantize(_CENT),
+                "basis": _in_ctc_basis(
+                    in_ctc, contributed, Decimal(str(rules["pf"].rules["employer_rate"]))
+                ),
+            }
+        )
     # TDS is not one of the engine's lines; it is a typed TDS MANUAL here.
     if month.tds:
         annual -= month.tds * TWELVE
@@ -220,6 +234,26 @@ async def take_home(
         employer_total=sum((r.monthly for r in employer_rows), Decimal("0.00")),
         review_flags=list(month.review_flags),
         warnings=_employer_pf_warnings(employee, salary, rules, month),
+    )
+
+
+def _in_ctc_basis(in_ctc: EmployerPfInCtc, contributed: TakeHomeLineRead, rate: Decimal) -> str:
+    """How the employer PF in the CTC is made up.
+
+    What it has over the contribution is the admin and EDLI charges only when
+    the structure and payroll charge the same wages; with different ceilings
+    (or PF on actual wages) it is more than that, and is not named so.
+    """
+    if in_ctc.percent is not None and in_ctc.wages is not None and in_ctc.percent > rate:
+        on_same_wages = in_ctc.wages * rate / 100
+        if abs(on_same_wages - contributed.monthly) < 1:
+            extra = format((in_ctc.percent - rate).normalize(), "f")
+            wages = format_inr(in_ctc.wages).removesuffix(".00")
+            return f"{rate}% PF + {extra}% admin/EDLI on PF wages {wages}"
+    amount = format_inr(contributed.monthly).removesuffix(".00")
+    return (
+        "Kept in the CTC by the salary structure; payroll contributes "
+        f"{amount} ({contributed.basis})"
     )
 
 

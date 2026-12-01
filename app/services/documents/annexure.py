@@ -98,6 +98,7 @@ async def build_annexure(
     worked out, so the letter says why instead of printing guesses.
     """
     from app.services.payroll.take_home import MonthUnavailableError, one_month
+    from app.services.payroll.templates import employer_pf_in_ctc
 
     try:
         month = await one_month(session, user, employee, salary, as_of)
@@ -146,6 +147,16 @@ async def build_annexure(
                 amount,
                 annual_of(line.code, amount),
             )
+
+    # As on the Salary master: the CTC holds the admin and EDLI charges too, so
+    # the rows add up to it. Payroll's line is the contribution alone.
+    in_ctc = employer_pf_in_ctc(salary, Decimal(month.pf_employer))
+    if in_ctc is not None and "PF_EMPLOYER" in employer_lines:
+        employer_lines["PF_EMPLOYER"] = (
+            _LETTER_LABELS["PF_EMPLOYER"],
+            in_ctc.monthly,
+            in_ctc.monthly * TWELVE,
+        )
 
     # The rows a reader expects even at nothing: PF, ESIC, PT and TDS on the
     # employee's side; PF and ESIC on the company's.
