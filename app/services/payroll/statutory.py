@@ -40,6 +40,7 @@ __all__ = [
     "BonusResult",
     "EsiContributionPeriod",
     "LwfResult",
+    "MonthPfCeiling",
     "PfBase",
     "PfElection",
     "PtStateResolution",
@@ -48,9 +49,11 @@ __all__ = [
     "compute_lwf",
     "compute_vpf",
     "esi_contribution_period",
+    "month_pf_ceiling",
     "resolve_pf_base",
     "resolve_professional_tax_state",
     "should_continue_esi",
+    "statutory_pf_ceiling",
 ]
 
 ZERO = Decimal(0)
@@ -569,6 +572,69 @@ def resolve_pf_base(
         base=ceiling,
         ceiling_applied=True,
         reason=f"PF is computed on the ceiling of {ceiling} rather than wages of {wage_base}.",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MonthPfCeiling:
+    """The PF wage ceiling for one month, and whether a part month moved it."""
+
+    #: The ceiling this month's PF is capped at.
+    ceiling: Decimal
+    #: The rule set's own ceiling, for a full month.
+    full: Decimal
+    prorated: bool
+    #: The statutory floor held it up (a short month under a raised ceiling).
+    floored: bool
+    note: str | None = None
+
+
+def statutory_pf_ceiling(rules: dict[str, Any]) -> Decimal:
+    """The legal PF wage ceiling, below which a contribution may never be capped.
+
+    `statutory_wage_ceiling` when the rule set names it; otherwise the EPS
+    ceiling, which is the statutory one; otherwise the rule set's own ceiling.
+    """
+    for key in ("statutory_wage_ceiling", "eps_wage_ceiling", "wage_ceiling"):
+        if rules.get(key) is not None:
+            return Decimal(str(rules[key]))
+    raise StatutoryError("The PF rule set has no wage ceiling.")
+
+
+def month_pf_ceiling(
+    *, ceiling: Decimal, rules: dict[str, Any], paid_days: Decimal, working_days: Decimal
+) -> MonthPfCeiling:
+    """The PF ceiling for a month, pro-rated for unpaid days where the rule set says so.
+
+    With `prorate_wage_ceiling` on, an employer that contributes above the
+    statutory ceiling (on 25,000, say) caps a part month at its share of that
+    ceiling - 23 of 30 days, 19,166.67 - as a manual register does. It is never
+    taken below the statutory ceiling (15,000): on wages up to it, PF is due on
+    every rupee actually paid. Off, or for a full month, the ceiling is the rule
+    set's. The payslip and the ECR both read this, so they cannot disagree.
+    """
+    unchanged = MonthPfCeiling(ceiling=ceiling, full=ceiling, prorated=False, floored=False)
+    if not rules.get("prorate_wage_ceiling") or working_days <= 0 or paid_days >= working_days:
+        return unchanged
+    floor = min(statutory_pf_ceiling(rules), ceiling)
+    share = _money(ceiling * max(paid_days, ZERO) / working_days)
+    if share >= floor:
+        return MonthPfCeiling(
+            ceiling=share,
+            full=ceiling,
+            prorated=True,
+            floored=False,
+            note=f"PF ceiling of {ceiling} pro-rated for {paid_days}/{working_days} days: {share}.",
+        )
+    return MonthPfCeiling(
+        ceiling=floor,
+        full=ceiling,
+        prorated=floor != ceiling,
+        floored=True,
+        note=(
+            f"PF ceiling of {ceiling} pro-rated for {paid_days}/{working_days} days is {share}, "
+            f"below the statutory {floor}; the statutory ceiling applies."
+        ),
     )
 
 

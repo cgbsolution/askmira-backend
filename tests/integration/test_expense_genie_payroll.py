@@ -12,6 +12,9 @@ Expense Genie is a fake (httpx MockTransport) answering its documented
   still lists it.
 * If Expense Genie is down at approval, the scheduler tells it later.
 * Without Expense Genie linked, nothing is asked.
+* Switched off in Payroll setup, nothing is asked either: the run says why,
+  finance pays the claim from Expense Genie, and switching it back on pays it
+  with the next run. Only an admin flips the switch, and each flip is audited.
 """
 
 from __future__ import annotations
@@ -28,16 +31,22 @@ import jwt
 import pytest
 from sqlalchemy import select
 
+from app.models.audit import AuditLog
 from app.models.linked_claims import LinkedClaimPayment
-from app.services.payroll import linked_expenses
+from app.schemas.payroll_run import PayrollSettingsUpdate
+from app.services.payroll import linked_expenses, payroll_settings
 from app.services.payroll import run as run_service
 from app.services.products import client as product_client
 from app.services.products import settings as product_settings
+from tests.integration import platform_support
 from tests.integration.conftest import requires_db
+from tests.integration.platform_support import bearer
 from tests.integration.test_payroll_money_flow import _org, _run, _slip
 from tests.integration.test_sales_procurement_link import _link
 
 pytestmark = requires_db
+
+client = platform_support.client
 
 SECRET = "expense-secret-0123456789abcdef0123456789ab"
 
@@ -68,7 +77,9 @@ class FakeExpenseGenie:
         if path == "query" and body["kind"] == "payable":
             assert body["params"] == {"scope": "company"}
             assert body["actor"]["role"] == "admin"
-            return httpx.Response(200, json={"kind": "payable", "scope": "company", "claims": self.claims})
+            return httpx.Response(
+                200, json={"kind": "payable", "scope": "company", "claims": self.claims}
+            )
         if path == "act" and body["kind"] == "claims.paid":
             assert claims["use"] == "act"
             done = [r for r in body["params"]["references"] if r not in self.paid]
@@ -93,7 +104,9 @@ def genie(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeExpenseGenie]:
     monkeypatch.setattr(
         product_client,
         "httpx",
-        types.SimpleNamespace(AsyncClient=factory, HTTPError=httpx.HTTPError, Timeout=httpx.Timeout),
+        types.SimpleNamespace(
+            AsyncClient=factory, HTTPError=httpx.HTTPError, Timeout=httpx.Timeout
+        ),
     )
     yield fake
     product_settings.reset_cache()
@@ -140,7 +153,9 @@ async def test_an_approved_claim_is_paid_with_salary_once_and_recorded_there(
 
     await run_service.approve_run(session, org["checker"], run.id)
     paid = (await session.scalars(select(LinkedClaimPayment))).all()
-    assert [(p.reference, p.amount, p.run_id) for p in paid] == [("EG-1", Decimal("1250.50"), run.id)]
+    assert [(p.reference, p.amount, p.run_id) for p in paid] == [
+        ("EG-1", Decimal("1250.50"), run.id)
+    ]
     assert paid[0].marked_at is not None and paid[0].mark_error is None
     assert genie.paid == ["EG-1"]
     act = next(c for c in genie.calls if c["path"] == "act")
@@ -185,3 +200,114 @@ async def test_without_expense_genie_nothing_is_asked(
     await run_service.compute_run(session, org["maker"], run.id)
     assert not _genie_lines(await _slip(session, run.id, org["staff_emp"].id))
     assert [c for c in genie.calls if c["path"] != "users/sync"] == []
+
+
+def _genie_source(run) -> dict[str, Any]:
+    [source] = [
+        n for n in run.input_notices if n["kind"] == "source" and n["key"] == "expense_genie_claims"
+    ]
+    return source
+
+
+async def test_switched_off_claims_stay_with_finance_until_switched_back_on(
+    session, tenant, legal_entity, location, genie
+) -> None:
+    org = await _org(session, tenant, legal_entity, location)
+    await _link(session, tenant, "expense", None)
+    genie.claims = [_claim("EG-1", org["staff"].email, "1250.50")]
+    off = await payroll_settings.save_settings(
+        session, org["maker"], PayrollSettingsUpdate(pay_expense_genie_claims=False)
+    )
+    await session.commit()
+    assert off.pay_expense_genie_claims is False
+
+    run = await _run(session, org, 2026, 9)
+    computed = await run_service.compute_run(session, org["maker"], run.id)
+    assert not _genie_lines(await _slip(session, run.id, org["staff_emp"].id))
+    assert [c for c in genie.calls if c["path"] in {"query", "act"}] == []
+    source = _genie_source(computed)
+    assert source["status"] == "switched_off"
+    assert "switched off in Payroll setup" in source["message"]
+
+    # Approving pays nothing there and records no payment: finance pays it.
+    await run_service.approve_run(session, org["checker"], run.id)
+    assert (await session.scalars(select(LinkedClaimPayment))).all() == []
+    assert genie.paid == []
+
+    # Switched back on, the next run pays the claim with salary.
+    await payroll_settings.save_settings(
+        session, org["maker"], PayrollSettingsUpdate(pay_expense_genie_claims=True)
+    )
+    await session.commit()
+    october = await _run(session, org, 2026, 10)
+    computed = await run_service.compute_run(session, org["maker"], october.id)
+    [line] = _genie_lines(await _slip(session, october.id, org["staff_emp"].id))
+    assert Decimal(line["amount"]) == Decimal("1250.50")
+    assert _genie_source(computed)["status"] == "included"
+
+    audits = (
+        await session.scalars(
+            select(AuditLog)
+            .where(AuditLog.entity_type == "payroll_settings")
+            .order_by(AuditLog.created_at)
+        )
+    ).all()
+    assert [a.changes["after"]["pay_expense_genie_claims"] for a in audits] == [False, True]
+    assert all(a.actor_user_id == org["maker"].id and a.entity_id == tenant.id for a in audits)
+
+
+async def test_only_an_admin_switches_claims_and_an_unchanged_save_is_not_audited(
+    client, session, tenant, legal_entity, location
+) -> None:
+    org = await _org(session, tenant, legal_entity, location)
+    url = "/api/v1/payroll/settings"
+
+    shown = await client.get(url, headers=bearer(org["checker"]))
+    assert shown.status_code == 200, shown.text
+    assert shown.json() == {"pay_expense_genie_claims": True}
+    assert (await client.get(url, headers=bearer(org["staff"]))).status_code == 403
+
+    refused = await client.put(
+        url, json={"pay_expense_genie_claims": False}, headers=bearer(org["checker"])
+    )
+    assert refused.status_code == 403
+
+    for _ in range(2):  # the second save changes nothing
+        saved = await client.put(
+            url, json={"pay_expense_genie_claims": False}, headers=bearer(org["maker"])
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json() == {"pay_expense_genie_claims": False}
+    assert (await client.get(url, headers=bearer(org["checker"]))).json() == {
+        "pay_expense_genie_claims": False
+    }
+    bad = await client.put(
+        url, json={"pay_expense_genie_claims": "maybe"}, headers=bearer(org["maker"])
+    )
+    assert bad.status_code == 422
+
+    audits = (
+        await session.scalars(select(AuditLog).where(AuditLog.entity_type == "payroll_settings"))
+    ).all()
+    assert len(audits) == 1
+    assert audits[0].changes == {
+        "before": {"pay_expense_genie_claims": True},
+        "after": {"pay_expense_genie_claims": False},
+    }
+
+
+async def test_one_workspace_switching_claims_off_leaves_another_alone(
+    client, session, tenant, other_tenant, hr_user, other_hr_user
+) -> None:
+    url = "/api/v1/payroll/settings"
+    off = await client.put(url, json={"pay_expense_genie_claims": False}, headers=bearer(hr_user))
+    assert off.status_code == 200, off.text
+
+    theirs = await client.get(url, headers=bearer(other_hr_user))
+    assert theirs.json() == {"pay_expense_genie_claims": True}
+    assert await payroll_settings.pays_expense_genie_claims(session, other_tenant.id) is True
+    assert await payroll_settings.pays_expense_genie_claims(session, tenant.id) is False
+    [audit] = (
+        await session.scalars(select(AuditLog).where(AuditLog.entity_type == "payroll_settings"))
+    ).all()
+    assert audit.tenant_id == tenant.id

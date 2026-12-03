@@ -108,7 +108,8 @@ from app.services.tax.sources import PAID_THROUGH_PAYROLL
 
 # Rule types resolved for every run. Professional Tax and the Labour Welfare
 # Fund are state levies, so they are resolved per employee by their location.
-CENTRAL_RULE_TYPES = ("pf", "esi", "tds", "wage_deductions")
+# "proration" names wage types pro-rated for unpaid days from its date.
+CENTRAL_RULE_TYPES = ("pf", "esi", "tds", "wage_deductions", "proration")
 STATE_RULE_TYPES = ("professional_tax", "labour_welfare_fund")
 
 # A run in one of these states has been signed off and is history.

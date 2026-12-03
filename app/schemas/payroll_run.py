@@ -38,6 +38,19 @@ class PayrollRunCreate(BaseModel):
     reason: str | None = Field(default=None, max_length=1000)
 
 
+class PayrollSettingsRead(BaseModel):
+    """The workspace's payroll choices (`services/payroll/payroll_settings.py`)."""
+
+    #: Approved Expense Genie claims are paid on the payslip, with salary.
+    pay_expense_genie_claims: bool = True
+
+
+class PayrollSettingsUpdate(BaseModel):
+    """Only what is sent changes."""
+
+    pay_expense_genie_claims: bool | None = None
+
+
 class InputSourceOptionRead(BaseModel):
     """An input source a supplementary run can draw on."""
 
@@ -99,7 +112,7 @@ class VarianceFlagRead(BaseModel):
 class InputSourceRead(BaseModel):
     key: str
     label: str
-    # included | nothing_due | not_available | blocked
+    # included | nothing_due | not_available | blocked | switched_off
     status: str
     message: str
     item_count: int = 0
@@ -415,6 +428,8 @@ RuleType = Literal[
     "labour_welfare_fund",
     "tds_non_salary",
     "wage_deductions",
+    # Wage types pro-rated for unpaid days from its date, and their rounding.
+    "proration",
 ]
 
 

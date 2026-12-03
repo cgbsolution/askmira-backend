@@ -83,6 +83,7 @@ from app.models.tenant import Tenant
 from app.models.user import User
 from app.services.loans import flexi
 from app.services.loans.reimbursements import ReimbursementError, accepted_for_payment
+from app.services.payroll import payroll_settings
 from app.services.payroll.engine import InputKind, InputLine, LoanRecoveryInput
 
 __all__ = [
@@ -132,7 +133,7 @@ class RunScope:
 class ProviderReport:
     key: str
     label: str
-    # included | nothing_due | not_available | blocked
+    # included | nothing_due | not_available | blocked | switched_off
     status: str
     message: str
     item_count: int = 0
@@ -154,6 +155,9 @@ class ProviderOutput:
         default_factory=lambda: defaultdict(list)
     )
     notices: list[str] = field(default_factory=list)
+    #: (status, message) for a source that was not asked at all, such as one the
+    #: workspace has switched off; the run page shows it instead of "nothing due".
+    not_asked: tuple[str, str] | None = None
 
 
 @dataclass(slots=True)
@@ -183,6 +187,13 @@ class InputProvider:
         raise NotImplementedError
 
     def report(self, output: ProviderOutput) -> ProviderReport:
+        if output.not_asked is not None:
+            return ProviderReport(
+                key=self.key,
+                label=self.label,
+                status=output.not_asked[0],
+                message=output.not_asked[1],
+            )
         count = sum(len(v) for v in output.lines.values()) + sum(
             len(v) for v in output.loans.values()
         )
@@ -1367,6 +1378,13 @@ class ExpenseGenieClaimProvider(InputProvider):
 
         output = ProviderOutput()
         if not scope.employee_ids or not await _linked(session, user.tenant_id):
+            return output
+        if not await payroll_settings.pays_expense_genie_claims(session, user.tenant_id):
+            output.not_asked = (
+                "switched_off",
+                f"Not paid with salary: switched off in Payroll setup. Finance pays approved "
+                f"{_GENIE_BRAND} claims there.",
+            )
             return output
         try:
             answer = await products.ask(session, user, _GENIE, "payable", {"scope": "company"})

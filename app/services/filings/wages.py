@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from app.services.payroll.statutory import month_pf_ceiling
+
 __all__ = [
     "EcrWages",
     "WageError",
@@ -114,6 +116,8 @@ def compute_ecr_wages(
     eps_member: bool = True,
     pf_on_actual_wage: bool = False,
     vpf: Decimal = ZERO,
+    paid_days: Decimal | None = None,
+    working_days: Decimal | None = None,
 ) -> EcrWages:
     """The four wage figures and the contribution split for one ECR line.
 
@@ -131,6 +135,9 @@ def compute_ecr_wages(
         vpf: voluntary PF deducted on the payslip. It is the employee's money
             for their PF account, so it is remitted with the employee's share;
             left off, it is deducted and never reaches the fund.
+        paid_days, working_days: the payslip's. Where the rule set pro-rates the
+            ceiling for a part month (`prorate_wage_ceiling`), EPF wages are capped
+            at the month's ceiling, as the payslip's PF was.
     """
     for name, value in (
         ("gross_earnings", gross_earnings),
@@ -155,6 +162,18 @@ def compute_ecr_wages(
     eps_ceiling = _rule(rules, "eps_wage_ceiling")
     edli_ceiling = _rule(rules, "edli_wage_ceiling")
     eps_rate = _rule(rules, "eps_rate")
+    if paid_days is not None and working_days is not None and not pf_on_actual_wage:
+        month = month_pf_ceiling(
+            ceiling=epf_ceiling, rules=rules, paid_days=paid_days, working_days=working_days
+        )
+        if month.ceiling != epf_ceiling:
+            # A part month's EPF ceiling caps the pension and insurance wages too:
+            # the portal refuses EPS or EDLI wages above EPF wages.
+            if pf_wage_base > month.ceiling and month.note:
+                notes.append(month.note)
+            epf_ceiling = month.ceiling
+            eps_ceiling = min(eps_ceiling, epf_ceiling)
+            edli_ceiling = min(edli_ceiling, epf_ceiling)
 
     # ── EPF wages ───────────────────────────────────────────────────────────
     if pf_on_actual_wage:

@@ -81,7 +81,7 @@ G = WageGroup
 STANDARD: tuple[_Spec, ...] = (
     # CTC wise input
     _Spec("GRATUITY", "GRATUITY AMOUNT MANUAL", C, G.CTC_INPUT, CalculationType.FORMULA,
-          value=None, formula="BASIC * 0.0481", taxable=False, pro_rate=False, order=5,
+          value=None, formula="BASIC * 0.0481", taxable=False, order=5,
           in_structure=True, old_names=("Gratuity",)),
     # 1 Regular earning
     _Spec("BASIC", "BASIC SALARY", E, G.REGULAR_EARNING, CalculationType.PERCENTAGE_OF,
@@ -101,7 +101,8 @@ STANDARD: tuple[_Spec, ...] = (
     _Spec("UNIFORM", "Uniform Allowance", E, G.REGULAR_EARNING, esi=True, order=70,
           old_names=("Uniform allowance",)),
     # 2 Variable earning
-    _Spec("BONUS", "BONUS", E, G.VARIABLE_EARNING, pro_rate=False, order=110,
+    # Paid monthly, so earned by the day like Basic: a part month pays its share.
+    _Spec("BONUS", "BONUS", E, G.VARIABLE_EARNING, order=110,
           old_names=("Bonus",)),
     _Spec("LEAVE_ENCASH", "LEAVE ENCASHMENT", E, G.VARIABLE_EARNING, pro_rate=False, order=120,
           old_names=("Leave encashment",)),
@@ -113,13 +114,15 @@ STANDARD: tuple[_Spec, ...] = (
           pro_rate=False, order=210, old_names=("Fuel reimbursement",)),
     _Spec("MEDICAL", "MEDICAL REIMBURSEMENT", R, G.REIMBURSEMENT, taxable=False,
           part_of_ctc=False, pro_rate=False, order=220, old_names=("Medical reimbursement",)),
-    # 4 Statutory deduction: typed for a person instead of worked out
+    # 4 Statutory deduction: typed for a person instead of worked out. A typed PF or
+    # ESIC amount is a full month's; a part month pro-rates it (engine). PT, LWF and
+    # TDS are never pro-rated.
     _Spec("ESIC_MANUAL", "ESIC EMPLOYEE CONTRIBUTION MANUAL", D, G.STATUTORY_DEDUCTION,
-          taxable=False, part_of_ctc=False, pro_rate=False, order=310),
+          taxable=False, part_of_ctc=False, order=310),
     _Spec("LWF_MANUAL", "LWF MANUAL", D, G.STATUTORY_DEDUCTION, taxable=False,
           part_of_ctc=False, pro_rate=False, order=320),
     _Spec("PF_MANUAL", "MPF CONTRIBUTION MANUAL", D, G.STATUTORY_DEDUCTION, taxable=False,
-          part_of_ctc=False, pro_rate=False, order=330),
+          part_of_ctc=False, order=330),
     _Spec("PT_MANUAL", "PROF. TAX MANUAL", D, G.STATUTORY_DEDUCTION, taxable=False,
           part_of_ctc=False, pro_rate=False, order=340),
     _Spec("TDS_MANUAL", "TDS MANUAL", D, G.STATUTORY_DEDUCTION, taxable=False,
@@ -132,14 +135,14 @@ STANDARD: tuple[_Spec, ...] = (
           order=510),
     # The employer's PF and ESIC for one person, instead of the PF / ESI rules'.
     _Spec("PF_ER_MANUAL", "PF EMPLOYER CONTRIBUTION MANUAL", C, G.COMPANY_CONTRIBUTION,
-          taxable=False, part_of_ctc=False, pro_rate=False, order=520),
+          taxable=False, part_of_ctc=False, order=520),
     _Spec("ESIC_ER_MANUAL", "ESIC EMPLOYER CONTRIBUTION MANUAL", C, G.COMPANY_CONTRIBUTION,
-          taxable=False, part_of_ctc=False, pro_rate=False, order=530),
-    # 7 Provision
-    _Spec("BONUS_PROVISION", "BONUS PROVISION", C, G.PROVISION, taxable=False, pro_rate=False,
+          taxable=False, part_of_ctc=False, order=530),
+    # 7 Provision: accrued on what is earned, so a part month accrues its share.
+    _Spec("BONUS_PROVISION", "BONUS PROVISION", C, G.PROVISION, taxable=False,
           order=610, old_names=("Bonus provision",)),
     _Spec("GRATUITY_PROVISION", "GRATUITY PROVISION", C, G.PROVISION, taxable=False,
-          pro_rate=False, order=620),
+          order=620),
 )  # fmt: skip
 
 

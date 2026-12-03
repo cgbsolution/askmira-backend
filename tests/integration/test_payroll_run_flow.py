@@ -19,9 +19,11 @@ from openpyxl import load_workbook
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.crypto import encrypt_secret
 from app.models.attendance import AttendancePeriodLock
 from app.models.audit import AuditAction, AuditLog
-from app.models.employee import Employee, EmploymentStatus
+from app.models.disbursement import EmployeeBankAccount
+from app.models.employee import Employee, EmploymentStatus, EmploymentType
 from app.models.loans import (
     ClaimStatus,
     InterestType,
@@ -39,6 +41,7 @@ from app.models.payroll import (
     BonusStatus,
     CalculationType,
     ComponentType,
+    EmployeeSalary,
     PayrollRuleSet,
     PayrollRun,
     PayrollRunStatus,
@@ -1055,6 +1058,10 @@ def _money_cell(value) -> Decimal:
     return Decimal(str(value or 0)).quantize(Decimal("0.01"))
 
 
+def col_of(headers: list, heading: str) -> int:
+    return headers.index(heading)
+
+
 async def test_the_salary_register_downloads_as_excel_and_every_row_adds_up(
     session: AsyncSession, org
 ) -> None:
@@ -1075,23 +1082,37 @@ async def test_the_salary_register_downloads_as_excel_and_every_row_adds_up(
     for heading in (
         "Employee code",
         "Employee name",
+        "Status",
         "PAN",
+        "Aadhaar",
         "UAN",
+        "Bank name",
         "Bank account",
+        "IFSC",
+        "Monthly CTC",
+        "Earned CTC",
         "Paid days",
         "Basic",
         "Special allowance",
         "Gross earnings",
-        "Total earnings",
         "PF (employee)",
         "TDS (income tax)",
         "Other deductions",
         "Total deductions",
         "Net pay",
+        "Other earnings",
+        "Total paid",
         "PF (employer)",
         "Employer cost",
     ):
         assert heading in headers, heading
+    # Net pay is salary alone; what other modules paid comes after it.
+    assert "Total earnings" not in headers
+    assert (
+        col_of(headers, "Net pay")
+        < col_of(headers, "Other earnings")
+        < col_of(headers, "Total paid")
+    )
     col = {heading: index for index, heading in enumerate(headers)}
     first_deduction, last_deduction = col["PF (employee)"], col["Other deductions"]
 
@@ -1107,20 +1128,31 @@ async def test_the_salary_register_downloads_as_excel_and_every_row_adds_up(
         payslip = payslips[codes[row[col["Employee code"]]].id]
         gross = _money_cell(row[col["Gross earnings"]])
         assert _money_cell(row[col["Basic"]]) + _money_cell(row[col["Special allowance"]]) == gross
-        total_earnings = _money_cell(row[col["Total earnings"]])
-        assert total_earnings == gross + _money_cell(row[col["Other earnings"]])
         deductions = sum(
             (_money_cell(value) for value in row[first_deduction : last_deduction + 1]),
             start=Decimal(0),
         )
         assert deductions == _money_cell(row[col["Total deductions"]])
-        assert total_earnings - deductions == _money_cell(row[col["Net pay"]])
-        assert _money_cell(row[col["Net pay"]]) == Decimal(str(payslip.net_pay))
+        assert gross - deductions == _money_cell(row[col["Net pay"]])
+        other = _money_cell(row[col["Other earnings"]])
+        assert _money_cell(row[col["Net pay"]]) + other == _money_cell(row[col["Total paid"]])
+        assert _money_cell(row[col["Total paid"]]) == Decimal(str(payslip.net_pay))
         assert _money_cell(row[col["Employer cost"]]) == Decimal(str(payslip.employer_cost))
+        assert row[col["Status"]] == "Active"
+        # The revision's CTC a month, and its share for the days paid.
+        salary = await session.get(EmployeeSalary, payslip.employee_salary_id)
+        monthly = (Decimal(str(salary.ctc_annual)) / 12).quantize(Decimal("0.01"))
+        assert _money_cell(row[col["Monthly CTC"]]) == monthly
+        earned = (
+            Decimal(str(salary.ctc_annual))
+            * Decimal(str(payslip.paid_days))
+            / (12 * Decimal(str(payslip.working_days)))
+        ).quantize(Decimal("0.01"))
+        assert _money_cell(row[col["Earned CTC"]]) == earned
 
     totals = list(next(sheet.iter_rows(min_row=12, max_row=12, values_only=True)))
     assert totals[col["Employee name"]] == "Total"
-    assert _money_cell(totals[col["Net pay"]]) == Decimal(str(computed.total_net))
+    assert _money_cell(totals[col["Total paid"]]) == Decimal(str(computed.total_net))
     assert _money_cell(totals[col["Gross earnings"]]) == Decimal(str(computed.total_gross))
     assert "Other pay & deductions" in book.sheetnames
 
@@ -1139,6 +1171,80 @@ async def test_the_salary_register_downloads_as_excel_and_every_row_adds_up(
     locked = load_workbook(io.BytesIO(content))["Salary register"]
     assert locked["A3"].value.startswith("Locked: approved")
     assert "Checker Test" in locked["A3"].value
+
+
+async def test_the_register_shows_bank_aadhaar_and_status_as_hr_keeps_them(
+    session: AsyncSession, org
+) -> None:
+    await _approved_rules(session, org)
+    session.add(_lock(org["tenant"], org["maker"], 2026, 4))
+    await session.commit()
+    run = await _open_run(session, org, 4)
+    await run_service.compute_run(session, org["maker"], run.id)
+
+    ids = list(
+        (await session.scalars(select(Payslip.employee_id).where(Payslip.run_id == run.id))).all()
+    )
+    people = sorted(
+        (await session.scalars(select(Employee).where(Employee.id.in_(ids)))).all(),
+        key=lambda e: e.employee_code,
+    )
+    assert len(people) >= 3
+    banked, legacy, intern = people[0], people[1], people[2]
+    tenant_id = org["tenant"].id
+    banked.aadhaar_number = "234567890123"
+    # The primary salary account wins over an older one and over the record's own number.
+    banked.bank_account_number, banked.bank_ifsc = "OLD-NUMBER", "OLDB0000001"
+    session.add_all(
+        [
+            EmployeeBankAccount(
+                tenant_id=tenant_id,
+                employee_id=banked.id,
+                account_number=encrypt_secret("50100123456789", tenant_id),
+                ifsc="HDFC0001234",
+                bank_name="HDFC Bank",
+                account_holder_name=banked.full_name,
+                is_primary=True,
+            ),
+            EmployeeBankAccount(
+                tenant_id=tenant_id,
+                employee_id=banked.id,
+                account_number=encrypt_secret("11112222", tenant_id),
+                ifsc="SBIN0000001",
+                bank_name="State Bank of India",
+                account_holder_name=banked.full_name,
+                is_primary=False,
+            ),
+        ]
+    )
+    legacy.bank_account_number, legacy.bank_ifsc = "001122334455", "ICIC0000099"
+    intern.employment_type = EmploymentType.INTERN
+    await session.commit()
+
+    _, content = await register_xlsx_service.register_xlsx(session, org["maker"], run.id)
+    sheet = load_workbook(io.BytesIO(content))["Salary register"]
+    headers = [cell.value for cell in sheet[7]]
+    col = {heading: index for index, heading in enumerate(headers)}
+    rows = {
+        row[col["Employee code"]]: row
+        for row in sheet.iter_rows(min_row=8, max_row=7 + len(people), values_only=True)
+    }
+
+    shown = rows[banked.employee_code]
+    assert shown[col["Aadhaar"]] == "234567890123"  # in full, never masked
+    assert (shown[col["Bank name"]], shown[col["Bank account"]], shown[col["IFSC"]]) == (
+        "HDFC Bank",
+        "50100123456789",
+        "HDFC0001234",
+    )
+    old = rows[legacy.employee_code]
+    assert (old[col["Bank name"]], old[col["Bank account"]], old[col["IFSC"]]) == (
+        None,
+        "001122334455",
+        "ICIC0000099",
+    )
+    assert rows[intern.employee_code][col["Status"]] == "Active (Intern)"
+    assert rows[banked.employee_code][col["Status"]] == "Active"
 
 
 async def test_the_register_waits_for_a_computed_run(session: AsyncSession, org) -> None:

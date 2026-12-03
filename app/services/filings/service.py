@@ -67,6 +67,7 @@ from app.services.filings.records import (
 )
 from app.services.filings.wages import EcrWages, WageError, compute_ecr_wages
 from app.services.payroll import companies, statutory_service
+from app.services.payroll.statutory import month_pf_ceiling
 
 __all__ = [
     "FilingBlockedError",
@@ -183,6 +184,9 @@ class _MonthPay:
     paid_days: Decimal
     #: Voluntary PF: remitted with the employee's share on the ECR.
     vpf: Decimal = Decimal(0)
+    #: The regular payslip's working days: with paid days, what a pro-rated PF
+    #: ceiling is worked out on.
+    working_days: Decimal = Decimal(0)
 
 
 def _as_decimal(value: object) -> Decimal:
@@ -242,6 +246,7 @@ async def _payslips(
                     lop_days=_as_decimal(payslip.lop_days),
                     paid_days=_as_decimal(payslip.paid_days),
                     vpf=_as_decimal(payslip.vpf or 0),
+                    working_days=_as_decimal(payslip.working_days),
                 ),
                 employee,
             )
@@ -261,6 +266,7 @@ async def _payslips(
         if not payslip.is_supplementary:
             pay.lop_days = _as_decimal(payslip.lop_days)
             pay.paid_days = _as_decimal(payslip.paid_days)
+            pay.working_days = _as_decimal(payslip.working_days)
     return list(merged.values())
 
 
@@ -509,6 +515,8 @@ async def ecr_wage_rows(
                 eps_member=_eps_member(employee),
                 pf_on_actual_wage=bool(election and election.on_actual_wage),
                 vpf=payslip.vpf,
+                paid_days=payslip.paid_days if payslip.working_days > 0 else None,
+                working_days=payslip.working_days if payslip.working_days > 0 else None,
             )
         except WageError as exc:
             if errors is not None:
@@ -575,6 +583,31 @@ async def generate_arrear_ecr(
     by_employee: dict[uuid.UUID, list[ArrearLine]] = {}
     for arrear in arrears:
         by_employee.setdefault(arrear.employee_id, []).append(arrear)
+    # The paid and working days of each month an arrear revises, from the
+    # regular payslip it recomputes: a PF ceiling pro-rated for that part month
+    # caps its arrear wages as it capped the month itself.
+    source_runs = {a.source_run_id for a in arrears if a.source_run_id is not None}
+    month_days: dict[tuple[uuid.UUID, uuid.UUID], tuple[Decimal, Decimal]] = {}
+    if source_runs:
+        for run_id, employee_id, paid_days, working_days in (
+            await session.execute(
+                tenant_scoped(
+                    select(
+                        Payslip.run_id, Payslip.employee_id, Payslip.paid_days, Payslip.working_days
+                    ).where(
+                        Payslip.run_id.in_(source_runs),
+                        Payslip.employee_id.in_(by_employee),
+                        Payslip.is_supplementary.is_(False),
+                    ),
+                    Payslip,
+                    user,
+                )
+            )
+        ).all():
+            month_days[(run_id, employee_id)] = (
+                Decimal(str(paid_days)),
+                Decimal(str(working_days)),
+            )
 
     exceptions: list[validation.FilingException] = []
     to_validate: list[dict[str, Any]] = []
@@ -635,6 +668,20 @@ async def generate_arrear_ecr(
             ceiling = Decimal(str(rules.rules["wage_ceiling"]))
             eps_ceiling = Decimal(str(rules.rules["eps_wage_ceiling"]))
             edli_ceiling = Decimal(str(rules.rules["edli_wage_ceiling"]))
+            days = (
+                month_days.get((arrear.source_run_id, employee_id))
+                if arrear.source_run_id is not None
+                else None
+            )
+            if days is not None and days[1] > 0 and not elections[key]:
+                # A part month's pro-rated ceiling, as the month's own return had it.
+                month_ceiling = month_pf_ceiling(
+                    ceiling=ceiling, rules=rules.rules, paid_days=days[0], working_days=days[1]
+                ).ceiling
+                if month_ceiling != ceiling:
+                    ceiling = month_ceiling
+                    eps_ceiling = min(eps_ceiling, ceiling)
+                    edli_ceiling = min(edli_ceiling, ceiling)
             eps_rate = Decimal(str(rules.rules["eps_rate"]))
             for sign, wage in (
                 (Decimal(-1), Decimal(str(arrear.paid_amount))),

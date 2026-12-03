@@ -1,17 +1,25 @@
 """A run's salary register as an Excel workbook: the month's payroll data, per person.
 
 One row per payslip, one column per wage type, the way an Indian salary
-register reads: who (code, name, department, PAN, UAN, bank), days, each
-earning, gross, each deduction, net pay, and what the employer pays on top.
+register reads: who (code, name, status, department, PAN, Aadhaar, UAN, bank),
+the CTC, days, each earning, gross, each deduction, net pay, and what the
+employer pays on top.
 
 Every row adds up exactly as the payslip does:
 
-    net pay      = gross earnings + other earnings - total deductions
+    net pay      = gross earnings - total deductions          (salary only)
+    total paid   = net pay + other earnings                   (the payslip's net pay:
+                                                               what the bank file pays)
     deductions   = statutory columns + structure deductions + other deductions
+    monthly CTC  = the salary revision's annual CTC / 12
+    earned CTC   = monthly CTC x paid days / working days
 
 "Other earnings" and "Other deductions" are what other modules put on the
 payslip (claims, overtime, adjustments, loan recoveries); the second sheet
-lists each of them. Taking a copy of everybody's pay is audited.
+lists each of them. Identifiers (PAN, Aadhaar, the bank account) are shown in
+full, as HR needs them; the salary account is the person's primary one, and an
+account that cannot be decrypted says so rather than failing the file. Taking a
+copy of everybody's pay is audited.
 """
 
 from __future__ import annotations
@@ -31,11 +39,13 @@ from openpyxl.worksheet.worksheet import Worksheet
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.crypto import EncryptionError, secret_reader
 from app.core.deps import tenant_scoped
 from app.models.audit import AuditAction
+from app.models.disbursement import DisbursementBatch, EmployeeBankAccount
 from app.models.employee import Employee
 from app.models.org import Department, LegalEntity, Location
-from app.models.payroll import Payslip
+from app.models.payroll import EmployeeSalary, Payslip
 from app.models.user import User
 from app.services import audit
 from app.services.payroll.payslips import (
@@ -54,7 +64,10 @@ from app.services.payroll.run import (
 )
 
 _ZERO = Decimal(0)
+_RUPEE = Decimal("0.01")
 _MONEY = "#,##0.00"
+#: Shown for an identifier that is stored but cannot be decrypted here.
+UNREADABLE = "Could not be read"
 _DATE = "dd-mmm-yyyy"
 
 _TITLE_FONT = Font(bold=True, size=14, color="1F1B16")
@@ -97,6 +110,120 @@ _INPUT_KIND_LABEL = {
 
 def _dec(value: Any) -> Decimal:
     return Decimal(str(value)) if value is not None else _ZERO
+
+
+_STATUS_WORDS = {
+    "active": "Active",
+    "on_notice": "On notice",
+    "on_leave": "On leave",
+    "exited": "Exited",
+    "pre_joining": "Pre-joining",
+}
+#: Shown beside the status; full time, the usual case, is not.
+_EMPLOYMENT_TYPE_WORDS = {
+    "part_time": "Part time",
+    "contract": "Contract",
+    "intern": "Intern",
+    "consultant": "Consultant",
+}
+
+
+def _status(employee: Employee, held: bool) -> str:
+    """The person's status as HR says it: "Active", "Active (Intern)", "Abscond",
+    and "salary held" when the run's bank file held their pay back."""
+    raw = str(getattr(employee.status, "value", employee.status) or "")
+    word = (
+        "Abscond"
+        if employee.exit_type == "absconding"
+        else _STATUS_WORDS.get(raw, raw.replace("_", " ").capitalize())
+    )
+    kind = _EMPLOYMENT_TYPE_WORDS.get(
+        str(getattr(employee.employment_type, "value", employee.employment_type) or "")
+    )
+    if kind:
+        word = f"{word} ({kind})"
+    return f"{word}; salary held" if held else word
+
+
+async def _salary_accounts(
+    session: AsyncSession, user: User, employees: list[Employee]
+) -> dict[uuid.UUID, tuple[str | None, str | None, str | None]]:
+    """(bank name, account number, IFSC) per person: the primary salary account,
+    or the account kept on the employee record from before accounts had a table."""
+    accounts: dict[uuid.UUID, tuple[str | None, str | None, str | None]] = {
+        e.id: (None, e.bank_account_number, e.bank_ifsc)
+        for e in employees
+        if e.bank_account_number or e.bank_ifsc
+    }
+    ids = [e.id for e in employees]
+    if not ids:
+        return accounts
+    rows = (
+        await session.scalars(
+            tenant_scoped(
+                select(EmployeeBankAccount)
+                .where(
+                    EmployeeBankAccount.employee_id.in_(ids),
+                    EmployeeBankAccount.is_primary.is_(True),
+                    EmployeeBankAccount.active.is_(True),
+                )
+                .order_by(EmployeeBankAccount.created_at.desc()),
+                EmployeeBankAccount,
+                user,
+            )
+        )
+    ).all()
+    read = secret_reader(user.tenant_id)
+    seen: set[uuid.UUID] = set()
+    for account in rows:
+        if account.employee_id in seen:
+            continue
+        seen.add(account.employee_id)
+        try:
+            number = read(account.account_number) or None
+        except EncryptionError:
+            number = UNREADABLE
+        accounts[account.employee_id] = (account.bank_name, number, account.ifsc)
+    return accounts
+
+
+async def _annual_ctc(
+    session: AsyncSession, user: User, payslips: list[Payslip]
+) -> dict[uuid.UUID, Decimal]:
+    """The annual CTC of the salary revision each payslip was computed on."""
+    ids = {p.employee_salary_id for p in payslips if p.employee_salary_id is not None}
+    if not ids:
+        return {}
+    rows = await session.execute(
+        tenant_scoped(
+            select(EmployeeSalary.id, EmployeeSalary.ctc_annual).where(EmployeeSalary.id.in_(ids)),
+            EmployeeSalary,
+            user,
+        )
+    )
+    return {row_id: _dec(ctc) for row_id, ctc in rows.all()}
+
+
+async def _held_payslips(session: AsyncSession, user: User, run_id: uuid.UUID) -> set[str]:
+    """Payslips the run's latest bank file held back and nothing has paid since."""
+    held = await session.scalar(
+        tenant_scoped(
+            select(DisbursementBatch.held)
+            .where(
+                DisbursementBatch.payroll_run_id == run_id,
+                DisbursementBatch.supplements_batch_id.is_(None),
+            )
+            .order_by(DisbursementBatch.created_at.desc())
+            .limit(1),
+            DisbursementBatch,
+            user,
+        )
+    )
+    return {
+        str(entry.get("payslip_id"))
+        for entry in held or []
+        if isinstance(entry, dict) and entry.get("payslip_id") and not entry.get("paid_in_batch_id")
+    }
 
 
 def _text(cell: Cell, value: str | None) -> None:
@@ -197,6 +324,9 @@ async def register_xlsx(
         return register_client_text(payslip) if imported else None
 
     payslips = [payslip for payslip, _ in rows]
+    accounts = await _salary_accounts(session, user, employees)
+    annual_ctc = await _annual_ctc(session, user, payslips)
+    held = await _held_payslips(session, user, run.id)
 
     earnings = _ordered_lines(payslips, "earning", frozenset())
     structure_deductions = _ordered_lines(payslips, "deduction", _STATUTORY_DEDUCTION_CODES)
@@ -252,33 +382,38 @@ async def register_xlsx(
         ("Employee", "S.No", "int"),
         ("Employee", "Employee code", "text"),
         ("Employee", "Employee name", "text"),
+        ("Employee", "Status", "text"),
         ("Employee", "Department", "text"),
         ("Employee", "Project", "text"),
         ("Employee", "Designation", "text"),
         ("Employee", "Location", "text"),
         ("Employee", "Date of joining", "date"),
         ("Employee", "PAN", "text"),
+        ("Employee", "Aadhaar", "text"),
         ("Employee", "UAN", "text"),
         ("Employee", "ESI number", "text"),
+        ("Employee", "Bank name", "text"),
         ("Employee", "Bank account", "text"),
         ("Employee", "IFSC", "text"),
+        ("CTC", "Monthly CTC", "money"),
+        ("CTC", "Earned CTC", "money"),
         ("Days", "Working days", "days"),
         ("Days", "Paid days", "days"),
         ("Days", "LOP days", "days"),
         ("Days", "Not employed days", "days"),
     ]
     columns += [("Earnings", name, "money") for _, name in earnings]
-    columns += [
-        ("Earnings", "Gross earnings", "money"),
-        ("Earnings", "Other earnings", "money"),
-        ("Earnings", "Total earnings", "money"),
-    ]
+    columns += [("Earnings", "Gross earnings", "money")]
     columns += [("Deductions", name, "money") for _, name in _STATUTORY_DEDUCTIONS]
     columns += [("Deductions", name, "money") for _, name in structure_deductions]
+    # Net pay is the salary alone. What other modules paid (claims, adjustments,
+    # arrears) follows it, and Total paid is the payslip's net: the bank transfer.
     columns += [
         ("Deductions", "Other deductions", "money"),
         ("Deductions", "Total deductions", "money"),
         ("Net", "Net pay", "money"),
+        ("Net", "Other earnings", "money"),
+        ("Net", "Total paid", "money"),
     ]
     columns += [("Employer", name, "money") for _, name in _STATUTORY_EMPLOYER]
     columns += [("Employer", name, "money") for _, name in employer_lines]
@@ -323,33 +458,48 @@ async def register_xlsx(
         # Whatever is left is what other modules deducted: loan recoveries,
         # advances, adjustments. Derived, so the row always adds up.
         other_deductions = total_deductions - sum(statutory, _ZERO) - sum(structure, _ZERO)
+        bank_name, account_number, ifsc = accounts.get(employee.id, (None, None, None))
+        ctc = annual_ctc.get(payslip.employee_salary_id) if payslip.employee_salary_id else None
+        monthly_ctc = (ctc / 12).quantize(_RUPEE) if ctc is not None else None
+        working_days = _dec(payslip.working_days)
+        # An off-cycle payslip pays no part of the structure, so it earns no CTC.
+        earned_ctc = (
+            (ctc * _dec(payslip.paid_days) / (12 * working_days)).quantize(_RUPEE)
+            if ctc is not None and working_days > 0 and not payslip.is_supplementary
+            else None
+        )
 
         values: list[Any] = [
             offset + 1,
             employee.employee_code,
             employee.full_name,
+            _status(employee, str(payslip.id) in held),
             departments.get(employee.department_id) if employee.department_id else None,
             project_of(payslip, employee),
             employee.designation,
             locations.get(employee.location_id) if employee.location_id else None,
             employee.date_of_joining,
             employee.pan,
+            employee.aadhaar_number,
             employee.uan,
             employee.esi_number,
-            employee.bank_account_number,
-            employee.bank_ifsc,
-            _dec(payslip.working_days),
+            bank_name,
+            account_number,
+            ifsc,
+            monthly_ctc,
+            earned_ctc,
+            working_days,
             _dec(payslip.paid_days),
             _dec(payslip.lop_days),
             _dec(payslip.not_employed_days),
             *[earning_amounts.get(code, _ZERO) for code, _ in earnings],
             gross,
-            other_earnings,
-            gross + other_earnings,
             *statutory,
             *structure,
             other_deductions,
             total_deductions,
+            gross - total_deductions,
+            other_earnings,
             _dec(payslip.net_pay),
             *[_dec(getattr(payslip, field)) for field, _ in _STATUTORY_EMPLOYER],
             *[employer_amounts.get(code, _ZERO) for code, _ in employer_lines],
@@ -367,7 +517,8 @@ async def register_xlsx(
             elif kind == "money":
                 cell.value = value
                 cell.number_format = _MONEY
-                totals[index - 1] = (totals[index - 1] or _ZERO) + value
+                if value is not None:
+                    totals[index - 1] = (totals[index - 1] or _ZERO) + value
             else:
                 cell.value = value
 
@@ -381,10 +532,8 @@ async def register_xlsx(
             cell.number_format = _MONEY
             cell.font = Font(bold=True)
 
-    _widths(
-        sheet,
-        [6, 13, 26, 18, 20, 16, 13, 13, 14, 13, 18, 13, 9, 9, 9, 10] + [14] * (len(columns) - 16),
-    )
+    leading = [6, 13, 26, 16, 18, 20, 16, 13, 13, 12, 15, 14, 13, 20, 19, 12, 13, 13, 9, 9, 9, 10]
+    _widths(sheet, leading + [14] * (len(columns) - len(leading)))
     sheet.freeze_panes = sheet.cell(row=first_data, column=4)
     sheet.auto_filter.ref = f"A{head_row}:{get_column_letter(len(columns))}{total_row - 1}"
 

@@ -26,6 +26,8 @@ from app.schemas.payroll_run import (
     InputSourceOptionRead,
     PayrollRunCreate,
     PayrollRunRead,
+    PayrollSettingsRead,
+    PayrollSettingsUpdate,
     PayslipRead,
     RegisterRead,
     RuleSetApprove,
@@ -39,6 +41,7 @@ from app.schemas.payroll_run import (
 from app.services.connections import zoho_books
 from app.services.payroll import challan_files as challan_service
 from app.services.payroll import journal as journal_service
+from app.services.payroll import payroll_settings
 from app.services.payroll import payslips as payslip_service
 from app.services.payroll import register_xlsx as register_xlsx_service
 from app.services.payroll import rule_sets as rule_set_service
@@ -112,6 +115,25 @@ async def approve_rule_set(
         confirm=confirmation(session, user, "payroll.rule_change"),
         request=request,
     )
+
+
+# ── Workspace payroll settings ──────────────────────────────────────────────
+
+
+@router.get("/settings", response_model=PayrollSettingsRead)
+async def get_payroll_settings(user: CurrentUser, session: DbSession) -> PayrollSettingsRead:
+    """The workspace's payroll choices, such as paying Expense Genie claims with salary."""
+    return await payroll_settings.get_settings(session, user.tenant_id)
+
+
+@router.put("/settings", response_model=PayrollSettingsRead, dependencies=ADMIN_ONLY)
+async def save_payroll_settings(
+    payload: PayrollSettingsUpdate, user: CurrentUser, session: DbSession, request: Request
+) -> PayrollSettingsRead:
+    """Change them. A run computed before the change keeps what it has until recomputed."""
+    result = await payroll_settings.save_settings(session, user, payload, request=request)
+    await session.commit()
+    return result
 
 
 # ── Runs ────────────────────────────────────────────────────────────────────

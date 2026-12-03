@@ -17,6 +17,7 @@ entered a version cannot approve it.
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -34,12 +35,18 @@ from app.models.payroll import PayrollRuleSet
 from app.models.user import User
 from app.schemas.payroll_run import RuleSetCreate, RuleSetRead
 from app.services import audit
-from app.services.payroll.engine import ESI_WAGE_BASES
+from app.services.payroll.engine import (
+    ESI_WAGE_BASES,
+    PRORATION_ROUNDINGS,
+    PRORATION_RULE_TYPE,
+)
 
 #: Levied by a state; the jurisdiction is the state code.
 STATE_RULE_TYPES = frozenset({"professional_tax", "labour_welfare_fund"})
 #: Levied nationally; the jurisdiction is the country.
-NATIONAL_RULE_TYPES = frozenset({"pf", "esi", "tds", "tds_non_salary", "wage_deductions"})
+NATIONAL_RULE_TYPES = frozenset(
+    {"pf", "esi", "tds", "tds_non_salary", "wage_deductions", PRORATION_RULE_TYPE}
+)
 NATIONAL_JURISDICTION = "IN"
 
 #: The keys each engine refuses to run without. Names only — no values.
@@ -63,12 +70,16 @@ REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     #: percentage of the wages (Payment of Wages Act s.7(3); Code on Wages s.18).
     "wage_deductions": ("max_deduction_percent",),
     "bonus": ("eligibility_wage_ceiling", "calculation_wage_ceiling"),
+    #: The wage types pro-rated for unpaid days from this version's date, whatever
+    #: each salary revision saved. An empty list pro-rates nothing extra.
+    PRORATION_RULE_TYPE: ("pro_rate_codes",),
 }
 
 #: Keys read as a number, and those of them read as a percentage. A value the
 #: engine cannot read as one is refused here rather than failing mid-run.
 _NUMBER_KEYS: dict[str, tuple[str, ...]] = {
-    "pf": REQUIRED_KEYS["pf"],
+    # statutory_wage_ceiling: the floor a pro-rated ceiling never goes below.
+    "pf": (*REQUIRED_KEYS["pf"], "statutory_wage_ceiling"),
     "esi": REQUIRED_KEYS["esi"],
     "tds": ("cess_percent",),
     "tds_non_salary": ("no_pan_rate",),
@@ -265,6 +276,59 @@ def rule_problems(rule_type: str, rules: dict[str, Any]) -> list[str]:
                     problems += _slab_problems(slabs, f"slabs_by_gender.{gender}")
     if rule_type == "labour_welfare_fund":
         problems += _lwf_problems(rules)
+    if rule_type == "pf":
+        problems += _pf_problems(rules)
+    if rule_type == PRORATION_RULE_TYPE:
+        problems += _proration_problems(rules)
+    return problems
+
+
+def _pf_problems(rules: dict[str, Any]) -> list[str]:
+    """The part-month switches `engine` and the ECR read on a PF rule set."""
+    problems = [
+        f"{key} must be true or false."
+        for key in ("apply_wage_ceiling", "prorate_wage_ceiling")
+        if key in rules and not isinstance(rules[key], bool)
+    ]
+    floor, ceiling = (
+        _number(rules.get("statutory_wage_ceiling")),
+        _number(rules.get("wage_ceiling")),
+    )
+    if floor is not None and ceiling is not None and floor > ceiling:
+        problems.append(
+            "statutory_wage_ceiling is the floor a pro-rated ceiling never goes below, so "
+            "it cannot be above wage_ceiling."
+        )
+    return problems
+
+
+_CODE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
+
+
+def _proration_problems(rules: dict[str, Any]) -> list[str]:
+    """Pay pro-rating as `engine._proration_policy` reads it."""
+    problems: list[str] = []
+    codes = rules.get("pro_rate_codes")
+    if not isinstance(codes, list) or not all(
+        isinstance(code, str) and _CODE.match(code) for code in codes
+    ):
+        problems.append(
+            "pro_rate_codes lists wage type codes as the Salary master shows them, like "
+            '["BONUS", "GRATUITY"].'
+        )
+    elif len(set(codes)) != len(codes):
+        problems.append("pro_rate_codes names a wage type twice.")
+    if "rounding" in rules and rules["rounding"] not in PRORATION_ROUNDINGS:
+        problems.append(
+            "rounding must be structure (the salary structure's rounding, usually whole "
+            "rupees) or paise."
+        )
+    unknown = sorted(set(rules) - {"pro_rate_codes", "rounding"})
+    if unknown:
+        problems.append(
+            f"{', '.join(unknown)} is not read by payroll. A pay pro-rating version carries "
+            "pro_rate_codes and, optionally, rounding."
+        )
     return problems
 
 

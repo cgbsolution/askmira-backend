@@ -36,18 +36,23 @@ from app.models.payroll import (
     PayrollRuleSet,
 )
 from app.services.loans.recovery import RecoveryError, plan_recovery
+from app.services.payroll.salary_structure import round_to_structure
 from app.services.payroll.statutory import (
     PfElection,
     StatutoryError,
     compute_lwf,
     compute_vpf,
+    month_pf_ceiling,
     resolve_pf_base,
     should_continue_esi,
+    statutory_pf_ceiling,
 )
 from app.services.payroll.tds import MonthFigures, TdsContext, compute_monthly_tds
 from app.services.tax.computation import TaxRuleError
 
 __all__ = [
+    "PRORATION_ROUNDINGS",
+    "PRORATION_RULE_TYPE",
     "ComputedInputLine",
     "InputKind",
     "InputLine",
@@ -59,6 +64,19 @@ __all__ = [
     "compute_payroll",
     "professional_tax_slab",
 ]
+
+#: The rule type that names the wage types pro-rated for unpaid days from its
+#: effective date, whatever each salary revision saved, and how a pro-rated
+#: amount is rounded. Effective-dated and approved like any rule set, so a
+#: month paid before it is recomputed exactly as it was paid.
+PRORATION_RULE_TYPE = "proration"
+#: "structure": to the salary structure's rounding (whole rupees, usually), as
+#: a register does by hand. "paise": to the paisa.
+PRORATION_ROUNDINGS = frozenset({"structure", "paise"})
+#: Typed statutory amounts that are a full month's figure, so a part month
+#: pro-rates them. Professional Tax is a slab, LWF a fixed levy and TDS the
+#: month's tax: those are never pro-rated.
+_PRORATED_OVERRIDES = frozenset({"pf", "pf_employer", "esi", "esi_employer"})
 
 _RUPEE = Decimal("0.01")
 _ZERO = Decimal(0)
@@ -236,6 +254,61 @@ def _contribution(
         )
     wage = base.quantize(_WHOLE_RUPEE, rounding=ROUND_HALF_UP)
     return (wage * rate / Decimal(100)).quantize(_WHOLE_RUPEE, rounding=mode).quantize(_RUPEE)
+
+
+def _fund_rounded(
+    rule_set: PayrollRuleSet | None, amount: Decimal, default_rounding: str
+) -> Decimal:
+    """An amount (not a wage) rounded the way the fund collects a contribution."""
+    rounding = (
+        str(rule_set.rules.get("contribution_rounding", default_rounding))
+        if rule_set is not None
+        else default_rounding
+    )
+    if rounding == "paise":
+        return _money(amount)
+    mode = _CONTRIBUTION_ROUNDING.get(rounding)
+    if mode is None:
+        raise PayrollRuleError(
+            f"The {rule_set.rule_type if rule_set else ''} rule set's contribution_rounding "
+            f"'{rounding}' is not one of nearest_rupee, next_rupee or paise."
+        )
+    return amount.quantize(_WHOLE_RUPEE, rounding=mode).quantize(_RUPEE)
+
+
+@dataclass(frozen=True, slots=True)
+class _Proration:
+    """What the pay pro-rating rule set in force says, or nothing when there is none."""
+
+    codes: frozenset[str] = frozenset()
+    to_structure: bool = False
+    rule_set_id: str | None = None
+
+
+def _proration_policy(rule_set: PayrollRuleSet | None) -> _Proration:
+    if rule_set is None:
+        return _Proration()
+    if not rule_set.is_approved:
+        raise PayrollRuleError(
+            f"The pay pro-rating rule set effective {rule_set.effective_from} has not been "
+            "approved. Payroll will not compute against it."
+        )
+    codes = rule_set.rules.get("pro_rate_codes", [])
+    if not isinstance(codes, list) or not all(isinstance(code, str) for code in codes):
+        raise PayrollRuleError(
+            "The pay pro-rating rule set's pro_rate_codes must be a list of wage type codes."
+        )
+    rounding = rule_set.rules.get("rounding", "paise")
+    if rounding not in PRORATION_ROUNDINGS:
+        raise PayrollRuleError(
+            f"The pay pro-rating rule set's rounding '{rounding}' is not one of "
+            f"{', '.join(sorted(PRORATION_ROUNDINGS))}."
+        )
+    return _Proration(
+        codes=frozenset(code.strip().upper() for code in codes if code.strip()),
+        to_structure=rounding == "structure",
+        rule_set_id=str(rule_set.id),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,36 +573,94 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
     # A statutory MANUAL wage type on the salary master replaces what payroll
     # would work out for that deduction. It is never paid as a line of its own.
     overrides: dict[str, Decimal] = {}
+    # Typed PF and ESI amounts that are pro-rated for this part month.
+    scaled_overrides: set[str] = set()
+
+    # Wage types the pay pro-rating rules in force pro-rate whatever the
+    # revision saved, and how a pro-rated amount is rounded.
+    policy = _proration_policy(payroll_input.rule_sets.get(PRORATION_RULE_TYPE))
+    structure = salary.__dict__.get("structure") if policy.to_structure else None
+    rounded_note = ""
+    if policy.to_structure:
+        places = structure.rounding_precision if structure is not None else 0
+        rounded_note = ", to the rupee" if places == 0 else f", to {places} decimal places"
+
+    def _part_month(full: Decimal) -> Decimal:
+        if not policy.to_structure:
+            return _money(full * lop_factor)
+        # Multiplied before dividing, so 25,000 x 23 / 30 has no remainder to
+        # round twice.
+        exact = full * paid_days / working_days
+        if structure is None:
+            return exact.quantize(_WHOLE_RUPEE, rounding=ROUND_HALF_UP).quantize(_RUPEE)
+        return round_to_structure(structure, exact).quantize(_RUPEE)
+
+    def _prorates(code: str, flagged: bool) -> bool:
+        return unpaid_days > 0 and (flagged or code in policy.codes)
 
     for component in sorted(salary.components, key=lambda c: c.display_order):
-        if component.component_code in STATUTORY_OVERRIDE_CODES:
-            overrides[STATUTORY_OVERRIDE_CODES[component.component_code]] = _money(
-                Decimal(str(component.monthly_amount))
-            )
-            prorated[component.component_code] = _ZERO
+        code = component.component_code
+        if code in STATUTORY_OVERRIDE_CODES:
+            key = STATUTORY_OVERRIDE_CODES[code]
+            overrides[key] = _money(Decimal(str(component.monthly_amount)))
+            if key in _PRORATED_OVERRIDES and _prorates(code, component.pro_rate_on_lop):
+                scaled_overrides.add(key)
+            prorated[code] = _ZERO
             continue
-        if component.component_code in PAID_WHEN_EARNED_CODES:
+        if code in PAID_WHEN_EARNED_CODES:
             # In the CTC, paid when earned (Adjustments), never as monthly pay.
-            prorated[component.component_code] = _ZERO
+            prorated[code] = _ZERO
             continue
         full = Decimal(str(component.monthly_amount))
-        if component.pro_rate_on_lop and unpaid_days > 0:
-            amount = _money(full * lop_factor)
-            basis = f"structure, prorated {paid_days}/{working_days} days ({unpaid_note})"
+        rule_set_id: str | None = None
+        if _prorates(code, component.pro_rate_on_lop):
+            amount = _part_month(full)
+            basis = (
+                f"structure, prorated {paid_days}/{working_days} days ({unpaid_note}){rounded_note}"
+            )
+            if policy.rule_set_id is not None and (
+                policy.to_structure or not component.pro_rate_on_lop
+            ):
+                # The pay pro-rating rules decided this line, so it names them.
+                rule_set_id = policy.rule_set_id
         else:
             amount = _money(full)
             basis = "structure"
 
-        prorated[component.component_code] = amount
+        prorated[code] = amount
         lines.append(
             ComputedLine(
-                code=component.component_code,
+                code=code,
                 name=component.component_name,
                 component_type=component.component_type,
                 amount=amount,
                 basis=basis,
+                rule_set_id=rule_set_id,
             )
         )
+
+    override_basis: dict[str, str] = {}
+
+    def _typed(
+        key: str,
+        rule_set: PayrollRuleSet | None,
+        default_rounding: str,
+        legal_minimum: Decimal | None = None,
+    ) -> Decimal:
+        """A typed statutory amount for this month: a full month's figure, pro-rated
+        for a part month, and never pro-rated below what the law requires on the
+        wages actually paid (nor raised above what was typed)."""
+        typed = overrides[key]
+        if key not in scaled_overrides:
+            override_basis[key] = _MANUAL_BASIS
+            return typed
+        amount = _fund_rounded(rule_set, typed * paid_days / working_days, default_rounding)
+        basis = f"{_MANUAL_BASIS}, prorated {paid_days}/{working_days} days ({unpaid_note})"
+        if legal_minimum is not None and typed > 0 and amount < min(typed, legal_minimum):
+            amount = min(typed, legal_minimum)
+            basis += f", raised to {amount}, the legal minimum on the wages paid"
+        override_basis[key] = basis
+        return amount
 
     # The structure is computed either way - the TDS projection needs this
     # month's figures - but a supplementary payslip does not pay it again.
@@ -593,6 +724,7 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
     pf_base = _ZERO
     pf_employee = pf_employer = vpf = _ZERO
     pf_employee_rate = pf_employer_rate = _ZERO
+    pf_ceiling_shown = ""
     if supplementary is None:
         pf_rules = _require_rule_set(payroll_input.rule_sets, "pf")
         pf_ceiling = _rule(pf_rules, "wage_ceiling")
@@ -601,21 +733,56 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
 
         # A tenant may opt out of the ceiling at the rule-set level, and an
         # individual employee may elect PF on actual wages. Both are configuration.
+        # A part month may also move the ceiling itself (`prorate_wage_ceiling`).
         with _statutory_errors():
+            month_ceiling = month_pf_ceiling(
+                ceiling=pf_ceiling,
+                rules=pf_rules.rules,
+                paid_days=paid_days,
+                working_days=working_days,
+            )
             resolved_base = resolve_pf_base(
                 wage_base=pf_wage_base,
-                ceiling=pf_ceiling,
+                ceiling=month_ceiling.ceiling,
                 ceiling_applies_by_default=bool(pf_rules.rules.get("apply_wage_ceiling", True)),
                 election=payroll_input.pf_election,
             )
+            statutory_ceiling = statutory_pf_ceiling(pf_rules.rules)
         pf_base = resolved_base.base
+        if resolved_base.ceiling_applied and month_ceiling.ceiling != month_ceiling.full:
+            pf_ceiling_shown = (
+                f" (ceiling {month_ceiling.full} pro-rated for {paid_days}/{working_days} days"
+                + (
+                    f", held at the statutory {month_ceiling.ceiling})"
+                    if month_ceiling.floored
+                    else ")"
+                )
+            )
 
         pf_employee = _contribution(pf_rules, pf_base, pf_employee_rate, "nearest_rupee")
         pf_employer = _contribution(pf_rules, pf_base, pf_employer_rate, "nearest_rupee")
+        # What the law requires on the wages actually paid: on every rupee up to
+        # the statutory ceiling, or all of it under an actual-wage election.
+        election = payroll_input.pf_election
+        legal_base = (
+            pf_wage_base
+            if election is not None and election.on_actual_wage
+            else min(pf_wage_base, statutory_ceiling)
+        )
         if "pf" in overrides:
-            pf_employee = overrides["pf"]
+            pf_employee = _typed(
+                "pf",
+                pf_rules,
+                "nearest_rupee",
+                _contribution(pf_rules, legal_base, pf_employee_rate, "nearest_rupee"),
+            )
         if "pf_employer" in overrides:
-            pf_employer = overrides["pf_employer"]
+            pf_employer = _typed(
+                "pf_employer",
+                pf_rules,
+                "nearest_rupee",
+                _contribution(pf_rules, legal_base, pf_employer_rate, "nearest_rupee"),
+            )
 
         # Voluntary PF is an *additional employee* contribution on the full wage
         # base. It never moves the employer's — treating it as a matched
@@ -668,9 +835,9 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
             )
 
     if "esi" in overrides:
-        esi_employee = overrides["esi"]
+        esi_employee = _typed("esi", esi_rules, "next_rupee")
     if "esi_employer" in overrides:
-        esi_employer = overrides["esi_employer"]
+        esi_employer = _typed("esi_employer", esi_rules, "next_rupee")
 
     # ── 5. Professional Tax — a state slab, looked up by gross ──────────────
     #
@@ -958,9 +1125,9 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
                     "Provident Fund (employee)",
                     ComponentType.DEDUCTION,
                     pf_employee,
-                    _MANUAL_BASIS
+                    override_basis["pf"]
                     if "pf" in overrides
-                    else f"{pf_employee_rate}% of PF wages {pf_wages_shown}",
+                    else f"{pf_employee_rate}% of PF wages {pf_wages_shown}{pf_ceiling_shown}",
                     str(pf_rules.id),
                 ),
                 ComputedLine(
@@ -968,9 +1135,9 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
                     "Provident Fund (employer)",
                     ComponentType.EMPLOYER_CONTRIBUTION,
                     pf_employer,
-                    _MANUAL_BASIS
+                    override_basis["pf_employer"]
                     if "pf_employer" in overrides
-                    else f"{pf_employer_rate}% of PF wages {pf_wages_shown}",
+                    else f"{pf_employer_rate}% of PF wages {pf_wages_shown}{pf_ceiling_shown}",
                     str(pf_rules.id),
                 ),
             ]
@@ -984,7 +1151,7 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
                     "ESI (employee)",
                     ComponentType.DEDUCTION,
                     esi_employee,
-                    _MANUAL_BASIS if "esi" in overrides else f"ESI wages {esi_wages_shown}",
+                    override_basis["esi"] if "esi" in overrides else f"ESI wages {esi_wages_shown}",
                     str(esi_rules.id),
                 ),
                 ComputedLine(
@@ -992,7 +1159,7 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
                     "ESI (employer)",
                     ComponentType.EMPLOYER_CONTRIBUTION,
                     esi_employer,
-                    _MANUAL_BASIS
+                    override_basis["esi_employer"]
                     if "esi_employer" in overrides
                     else f"ESI wages {esi_wages_shown}",
                     str(esi_rules.id),
@@ -1008,7 +1175,7 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
                     "ESI (employee)",
                     ComponentType.DEDUCTION,
                     esi_employee,
-                    _MANUAL_BASIS,
+                    override_basis.get("esi", _MANUAL_BASIS),
                 )
             )
         if esi_employer:
@@ -1018,7 +1185,7 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
                     "ESI (employer)",
                     ComponentType.EMPLOYER_CONTRIBUTION,
                     esi_employer,
-                    _MANUAL_BASIS,
+                    override_basis.get("esi_employer", _MANUAL_BASIS),
                 )
             )
     if vpf and pf_rules is not None:
