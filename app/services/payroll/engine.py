@@ -73,6 +73,25 @@ PRORATION_RULE_TYPE = "proration"
 #: "structure": to the salary structure's rounding (whole rupees, usually), as
 #: a register does by hand. "paise": to the paisa.
 PRORATION_ROUNDINGS = frozenset({"structure", "paise"})
+#: The standard pay pro-rating every workspace gets, with no version of its own,
+#: for periods ending on or after `STANDARD_PRORATION_FROM`: bonus, gratuity,
+#: their provisions and typed PF / ESIC are earned by the day like Basic, so a
+#: short month pays its share, rounded as the salary structure rounds. A
+#: workspace's own approved version replaces it from that version's date (an
+#: empty `pro_rate_codes` turns it off). Earlier periods compute as they were
+#: paid: the standard did not exist then.
+STANDARD_PRORATION_CODES = (
+    "BONUS",
+    "GRATUITY",
+    "BONUS_PROVISION",
+    "GRATUITY_PROVISION",
+    "PF_MANUAL",
+    "PF_ER_MANUAL",
+    "ESIC_MANUAL",
+    "ESIC_ER_MANUAL",
+)
+STANDARD_PRORATION_ROUNDING = "structure"
+STANDARD_PRORATION_FROM = date(2026, 11, 1)
 #: Typed statutory amounts that are a full month's figure, so a part month
 #: pro-rates them. Professional Tax is a slab, LWF a fixed levy and TDS the
 #: month's tax: those are never pro-rated.
@@ -283,11 +302,19 @@ class _Proration:
     codes: frozenset[str] = frozenset()
     to_structure: bool = False
     rule_set_id: str | None = None
+    #: The built-in standard is in force (no version of the workspace's own).
+    standard: bool = False
 
 
-def _proration_policy(rule_set: PayrollRuleSet | None) -> _Proration:
+def _proration_policy(rule_set: PayrollRuleSet | None, period_end: date) -> _Proration:
     if rule_set is None:
-        return _Proration()
+        if period_end < STANDARD_PRORATION_FROM:
+            return _Proration()
+        return _Proration(
+            codes=frozenset(STANDARD_PRORATION_CODES),
+            to_structure=STANDARD_PRORATION_ROUNDING == "structure",
+            standard=True,
+        )
     if not rule_set.is_approved:
         raise PayrollRuleError(
             f"The pay pro-rating rule set effective {rule_set.effective_from} has not been "
@@ -578,7 +605,9 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
 
     # Wage types the pay pro-rating rules in force pro-rate whatever the
     # revision saved, and how a pro-rated amount is rounded.
-    policy = _proration_policy(payroll_input.rule_sets.get(PRORATION_RULE_TYPE))
+    policy = _proration_policy(
+        payroll_input.rule_sets.get(PRORATION_RULE_TYPE), payroll_input.period_end
+    )
     structure = salary.__dict__.get("structure") if policy.to_structure else None
     rounded_note = ""
     if policy.to_structure:
@@ -618,6 +647,8 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
             basis = (
                 f"structure, prorated {paid_days}/{working_days} days ({unpaid_note}){rounded_note}"
             )
+            if policy.standard and not component.pro_rate_on_lop:
+                basis += " (standard pay pro-rating)"
             if policy.rule_set_id is not None and (
                 policy.to_structure or not component.pro_rate_on_lop
             ):

@@ -137,14 +137,15 @@ def test_a_late_joiner_above_the_ceiling_is_not_covered_by_a_part_month() -> Non
 
 
 def test_a_late_joiner_below_the_ceiling_pays_on_what_is_paid() -> None:
-    # Basic 16,335 is covered; 15 of 30 days paid, so ESI is on 8,167.50.
+    # Basic 16,335 is covered; 15 of 30 days paid is 8,167.50, which November's
+    # standard pay pro-rating rounds to the rupee as the register does: 8,168.
     result = month(
         cgb_salary("16335", "6534", "4999", "1361"),
         {**ESI, "wage_base": "pf_wages"},
         not_employed=15,
     )
-    assert result.esi_employee == Decimal("62.00")  # 0.75% of 8,167.50, rounded up
-    assert result.esi_wage_base == Decimal("8167.50")
+    assert result.esi_employee == Decimal("62.00")  # 0.75% of 8,168, rounded up
+    assert result.esi_wage_base == Decimal("8168.00")
 
 
 def test_loss_of_pay_does_not_bring_a_high_earner_under_esi() -> None:

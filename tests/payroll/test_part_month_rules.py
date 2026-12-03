@@ -4,10 +4,13 @@ Three differences between that register and AskMiraa's, each a rule:
 
 - **Bonus, gratuity and typed PF/ESI were paid in full in a short month.** Their
   salary revisions saved "not pro-rated", and a revision already paid on is
-  history, so a pay pro-rating rule set names the wage types pro-rated from its
-  own date. A month before it recomputes exactly as it was paid.
+  history. From November 2026 every workspace pro-rates them by the standard
+  pay pro-rating, with no version of its own; a workspace's own version
+  replaces the standard from its date. A month before November 2026
+  recomputes exactly as it was paid.
 - **Pro-rated amounts carried paise.** The register rounds each to the rupee, as
-  the salary structure says; the same rule set turns that on.
+  the salary structure says; the standard (and a version saying "structure")
+  does the same.
 - **The PF ceiling for a part month.** With `prorate_wage_ceiling` a ceiling
   above the statutory one is pro-rated for unpaid days, never below the
   statutory floor. The ECR caps EPF (and EPS, EDLI) wages the same way.
@@ -117,17 +120,27 @@ def proration(codes=None, rounding="structure", approved=True):
     )
 
 
-def november(salary, *, paid: int, pf=None, esi=None, rules=None):
+#: A workspace's own version that switches the standard off: pay as each
+#: revision saved, to the paisa, as before November 2026.
+OFF = {"proration": None}
+
+
+def november(salary, *, paid: int, pf=None, esi=None, rules=None, month=(2026, 11)):
     unpaid = Decimal(30 - paid)
     rule_sets = {"pf": rule_set("pf", pf or PF25)}
     if esi is not None:
         rule_sets["esi"] = rule_set("esi", esi)
+    if rules is OFF:
+        rules = {"proration": proration(codes=[], rounding="paise")}
     rule_sets.update(rules or {})
+    # September 2026 has 30 days too, so a month before the standard compares
+    # figure for figure.
+    year, number = month
     return compute_payroll(
         PayrollInput(
             employee_salary=salary,
-            period_start=date(2026, 11, 1),
-            period_end=date(2026, 11, 30),
+            period_start=date(year, number, 1),
+            period_end=date(year, number, 30),
             working_days=Decimal(30),
             lop_days=unpaid,
             rule_sets=rule_sets,
@@ -147,12 +160,47 @@ def sanjeev() -> EmployeeSalary:
     return cgb_salary("20834", "8334", "6375", "1735")
 
 
-def test_without_the_rules_a_bonus_saved_unprorated_is_paid_in_full() -> None:
-    # What November's run paid Sanjeev for 28 of 30 days.
-    result = november(sanjeev(), paid=28)
+def test_before_november_2026_a_bonus_saved_unprorated_is_paid_in_full() -> None:
+    # What a month before the standard paid Sanjeev for 28 of 30 days: unchanged.
+    result = november(sanjeev(), paid=28, month=(2026, 9))
     assert amount(result, "BONUS") == Decimal("1735.00")
     assert amount(result, "BASIC") == Decimal("19445.07")  # paise, as before
     assert result.gross_earnings == Decimal("34908.47")
+
+
+def test_a_workspace_that_switches_the_standard_off_pays_as_each_revision_saved() -> None:
+    result = november(sanjeev(), paid=28, rules=OFF)
+    assert amount(result, "BONUS") == Decimal("1735.00")
+    assert amount(result, "BASIC") == Decimal("19445.07")
+    assert result.gross_earnings == Decimal("34908.47")
+
+
+def test_with_no_version_of_its_own_every_workspace_gets_the_standard_from_november() -> None:
+    # No pay pro-rating version entered or approved: November is the register's.
+    result = november(sanjeev(), paid=28)
+    assert amount(result, "BONUS") == Decimal("1619.00")
+    assert amount(result, "BASIC") == Decimal("19445.00")
+    assert result.gross_earnings == Decimal("34792.00")
+    bonus = next(line for line in result.lines if line.code == "BONUS")
+    assert "prorated 28/30 days" in bonus.basis and "standard pay pro-rating" in bonus.basis
+    assert bonus.rule_set_id is None  # no version decided it
+    basic = next(line for line in result.lines if line.code == "BASIC")
+    assert "standard pay pro-rating" not in basic.basis  # Basic was pro-rated anyway
+    # A full month is untouched.
+    assert amount(november(sanjeev(), paid=30), "BONUS") == Decimal("1735.00")
+
+
+def test_a_workspaces_own_version_replaces_the_standard() -> None:
+    salary = cgb_salary(
+        "20000",
+        "8000",
+        "10000",
+        "1500",
+        _line("GRATUITY", C, "962", pro_rate=False, taxable=False, order=5),
+    )
+    result = november(salary, paid=15, rules={"proration": proration(["BONUS"])})
+    assert amount(result, "BONUS") == Decimal("750.00")
+    assert amount(result, "GRATUITY") == Decimal("962.00")  # not named, so as saved
 
 
 def test_with_the_rules_the_bonus_is_pro_rated_and_rounded_like_the_register() -> None:
@@ -199,11 +247,12 @@ def test_gratuity_and_its_provision_accrue_on_the_days_paid() -> None:
         _line("GRATUITY", C, "962", pro_rate=False, taxable=False, order=5),
         _line("GRATUITY_PROVISION", C, "962", pro_rate=False, taxable=False, order=6),
     )
-    without = november(salary, paid=15)
+    without = november(salary, paid=15, rules=OFF)
     assert amount(without, "GRATUITY") == Decimal("962.00")
-    result = november(salary, paid=15, rules={"proration": proration()})
-    assert amount(result, "GRATUITY") == Decimal("481.00")
-    assert amount(result, "GRATUITY_PROVISION") == Decimal("481.00")
+    for rules in ({"proration": proration()}, None):  # a version, or the standard
+        result = november(salary, paid=15, rules=rules)
+        assert amount(result, "GRATUITY") == Decimal("481.00")
+        assert amount(result, "GRATUITY_PROVISION") == Decimal("481.00")
 
 
 def test_an_unapproved_pro_rating_version_is_refused() -> None:
@@ -221,7 +270,10 @@ def _typed(code: str, monthly: str, kind: ComponentType = D) -> EmployeeSalaryCo
 def test_a_typed_pf_is_a_full_months_figure_without_the_rules() -> None:
     # Komal, 3 of 30 days on Basic 50,000 with PF typed at 3,000: paid in full.
     salary = cgb_salary("50000", "20000", "25000", "0", _typed("PF_MANUAL", "3000"))
-    assert november(salary, paid=3).pf_employee == Decimal("3000.00")
+    assert november(salary, paid=3, rules=OFF).pf_employee == Decimal("3000.00")
+    assert november(salary, paid=3, month=(2026, 9)).pf_employee == Decimal("3000.00")
+    # The standard pro-rates it: 12% of the 5,000 Basic paid.
+    assert november(salary, paid=3).pf_employee == Decimal("600.00")
 
 
 def test_a_typed_pf_is_pro_rated_but_never_below_the_legal_minimum() -> None:
@@ -286,8 +338,9 @@ def test_a_typed_esi_is_pro_rated_and_rounded_up_like_esic() -> None:
         _typed("ESIC_MANUAL", "113"),
         _typed("ESIC_ER_MANUAL", "488", C),
     )
-    without = november(salary, paid=26, esi=ESI)
+    without = november(salary, paid=26, esi=ESI, rules=OFF)
     assert without.esi_employee == Decimal("113.00")
+    assert november(salary, paid=26, esi=ESI).esi_employee == Decimal("98.00")  # standard
     result = november(salary, paid=26, esi=ESI, rules={"proration": proration()})
     # 113 x 26/30 = 97.93 -> 98; 488 x 26/30 = 422.93 -> 423.
     assert result.esi_employee == Decimal("98.00")
