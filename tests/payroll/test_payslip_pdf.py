@@ -443,3 +443,78 @@ def test_a_semi_transparent_logo_prints_at_full_strength() -> None:
     uri, _width, _height = _print_logo(logo.getvalue())
     printed = Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[1]))).convert("RGB")
     assert printed.getpixel((150, 50)) == (20, 40, 60)
+
+
+def test_an_imported_month_shows_its_registers_rate_not_a_later_revision() -> None:
+    """A revision set up later and dated back must not stand in for the month's own rate."""
+    details = {"cells": {"Basic Salary (J)": "25000", "Basic Salary (P)": "25000"}}
+    line = {
+        "code": "BASIC",
+        "name": "BASIC SALARY",
+        "type": "earning",
+        "amount": "25000",
+        "source": {"column": "P", "header": "Basic Salary", "raw": "25000"},
+    }
+    doc = document(
+        line_items=[line],
+        input_lines=[],
+        tds="0",
+        gross_earnings="25000",
+        other_earnings="0",
+        total_deductions="0",
+        net_pay="25000",
+        working_days="31",
+        paid_days="31",
+        not_employed_days="0",
+        import_details=details,
+        monthly_rates={"BASIC": "32000.00"},
+    )
+    assert doc.earning_rows[0].actual == Decimal("25000")
+
+
+def test_a_sheets_gross_line_reads_the_rate_it_points_at() -> None:
+    """Gross-only sheets: the Actual column is the Gross Salary rate, even in a part month."""
+    line = {
+        "code": "GROSS",
+        "name": "GROSS SALARY",
+        "type": "earning",
+        "amount": "64000",
+        "source": {
+            "column": "L",
+            "header": "Earning Salary",
+            "raw": "64000",
+            "rate": {"column": "F", "header": "Gross Salary", "raw": "120000"},
+        },
+    }
+    doc = document(
+        line_items=[line],
+        input_lines=[],
+        tds="12000",
+        gross_earnings="64000",
+        other_earnings="0",
+        total_deductions="12000",
+        net_pay="52000",
+        working_days="31",
+        paid_days="17",
+        not_employed_days="14",
+        import_details={"cells": {"Gross Salary (F)": "120000", "Earning Salary (L)": "64000"}},
+    )
+    assert doc.earning_rows[0].actual == Decimal("120000")
+    broken = {**line, "source": {**line["source"], "rate": {"raw": "n/a"}}}
+    assert (
+        document(
+            line_items=[broken],
+            input_lines=[],
+            tds="12000",
+            gross_earnings="64000",
+            other_earnings="0",
+            total_deductions="12000",
+            net_pay="52000",
+            working_days="31",
+            paid_days="17",
+            import_details={},
+        )
+        .earning_rows[0]
+        .actual
+        is None
+    )

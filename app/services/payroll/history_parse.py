@@ -330,6 +330,12 @@ class RegisterRow:
     pf_employer: Decimal | None = None
     esi_employer: Decimal | None = None
     gratuity: Decimal | None = None
+    #: Figures factoHR registers never have, set by readers of hand-made payroll
+    #: sheets: overtime paid, a salary advance recovered, a leave deduction in
+    #: rupees. Each becomes a payslip line of its own.
+    overtime: Decimal | None = None
+    advance_recovery: Decimal | None = None
+    leave_deduction: Decimal | None = None
     #: {"Header (letter)": raw text} for every non-identifier, non-empty cell.
     cells: dict[str, str] = field(default_factory=dict)
     #: key → raw text of the cell the key was read from.

@@ -136,6 +136,14 @@ def _imported_rate(line: dict[str, Any], import_details: dict | None) -> Decimal
     """
     source = line.get("source")
     if isinstance(source, dict):
+        # A sheet that pays one gross figure names its rate column outright
+        # ("Gross Salary", "Fix Gross Salary"): the importer points at it.
+        rate = source.get("rate")
+        if isinstance(rate, dict) and str(rate.get("raw") or "").strip():
+            try:
+                return Decimal(str(rate["raw"]).replace(",", ""))
+            except ArithmeticError:
+                return None
         header, column = source.get("header"), source.get("column")
         if not header or not column:
             return None
@@ -278,7 +286,11 @@ def build_payslip_document(
         if kind == "earning":
             earnings.append((name, amount))
             code = str(line.get("code") or "")
-            actual = rates.get(code) if code in rates else _imported_rate(line, import_details)
+            # An imported month shows the rate its own register row held: the
+            # revision it links to may be a breakup set up later and dated back.
+            actual = _imported_rate(line, import_details)
+            if actual is None:
+                actual = rates.get(code)
             if actual is None and full_month:
                 # No rate on record (factoHR's 2023 registers had only the paid
                 # column): in a month paid in full, the rate is what was paid.

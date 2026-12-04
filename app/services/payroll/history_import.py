@@ -87,8 +87,36 @@ __all__ = [
 ]
 
 SYSTEM = "factoHR"
+#: The input lines carrying a register's own differences. Kept for every
+#: source: the portal knows these lines by this provider.
 PROVIDER = "factohr_register"
 STRUCTURE_NAME = "Standard CTC"
+
+
+@dataclass(frozen=True, slots=True)
+class Source:
+    """The payroll the months were paid on, as the imported records name it."""
+
+    #: Stored as the run's and payslip's `import_details.system`; every screen,
+    #: the bank-file refusal and Form 16 show it ("Imported · factoHR").
+    name: str
+    #: One month's file: "factoHR payroll register".
+    register: str
+    #: All of them: "factoHR payroll registers".
+    registers: str
+    #: The month's file in a line's basis: "Feb 2025 register".
+    month_file: str
+    #: Where AskMiraa's own salary dates came from, for a revision kept as it is.
+    people_record: str
+
+
+FACTOHR = Source(
+    name=SYSTEM,
+    register="factoHR payroll register",
+    registers="factoHR payroll registers",
+    month_file="register",
+    people_record="the Employee Detail",
+)
 
 _ZERO = Decimal(0)
 _PAISE = Decimal("0.01")
@@ -114,10 +142,19 @@ _DEDUCTION_LINES = (
     ("PT", "Professional tax", "professional_tax"),
     ("OTHER_DEDUCTION", "Other deduction", "other_deduction"),
 )
+#: Lines only hand-made payroll sheets have (factoHR registers never set them).
+_EXTRA_EARNING_LINES = (("OVERTIME", "Overtime", "overtime"),)
+_EXTRA_DEDUCTION_LINES = (
+    ("ADVANCE_RECOVERY", "Salary advance recovered", "advance_recovery"),
+    ("LEAVE_DEDUCTION", "Leave deduction", "leave_deduction"),
+)
+_EXTRA_DEDUCTION_KEYS = tuple(k for _, _, k in _EXTRA_DEDUCTION_LINES)
+#: A sheet that pays one gross figure, with no Basic / HRA / Special / Bonus.
+_GROSS_LINE = ("GROSS", "GROSS SALARY")
 _EMPLOYER_LINES = (
     (
         "PF_EMPLOYER",
-        "Provident fund (employer, incl. admin & EDLI as in factoHR)",
+        "Provident fund (employer, incl. admin & EDLI as in {system})",
         "pf_employer",
     ),
     ("ESI_EMPLOYER", "ESI (employer)", "esi_employer"),
@@ -134,6 +171,8 @@ _INPUT_NAMES = {
 _PAID_KEYS = (
     *(f"earned_{k}" for k in (*EARNING_PARTS, "gross")),
     *DEDUCTION_KEYS,
+    "overtime",
+    *_EXTRA_DEDUCTION_KEYS,
     "total_deduction",
     "net_salary",
     "adjustment",
@@ -379,6 +418,7 @@ class ImportPlan:
     issues: list[Issue]
     people: dict[str, Any]
     planned_at: datetime
+    source: Source = FACTOHR
     applied: bool = False
     dry_run: bool = False
     stats: dict[str, Any] = field(default_factory=dict)
@@ -537,13 +577,13 @@ def _row_source(rows: list[RegisterRow], key: str) -> dict[str, Any] | list[dict
     ]
 
 
-def _basis(label: str, rows: list[RegisterRow]) -> str:
+def _basis(label: str, rows: list[RegisterRow], source: Source = FACTOHR) -> str:
     where = (
         f"row {rows[0].row}"
         if len(rows) == 1
         else " + ".join(f"{row.sheet} row {row.row}" for row in rows)
     )
-    return f"As paid in factoHR — {label} register, {rows[0].file}, {where}"
+    return f"As paid in {source.name} — {label} {source.month_file}, {rows[0].file}, {where}"
 
 
 def _register_raw(row: RegisterRow) -> dict[str, str | None]:
@@ -584,10 +624,11 @@ def _build_payslip(
     projects: dict[str, uuid.UUID | None],
     unmatched_accounts: Counter,
     issues: list[Issue],
+    source: Source = FACTOHR,
 ) -> PayslipPlan:
     label = _label(year, month)
     key = _month_key(year, month)
-    basis = _basis(label, rows)
+    basis = _basis(label, rows, source)
     first = rows[0]
     where = {"month": key, "file": first.file, "sheet": first.sheet, "row": first.row}
 
@@ -612,37 +653,52 @@ def _build_payslip(
         parts_total += amount
         if amount != _ZERO:
             lines.append(line(code, name, "earning", amount, _row_source(rows, f"earned_{part}")))
-    if _present(rows, "earned_gross"):
+    has_parts = any(f"earned_{p}" in row.columns for row in rows for p in EARNING_PARTS)
+    if not has_parts and _present(rows, "earned_gross"):
+        # A sheet that pays one gross figure, with no breakup: that figure is
+        # the line, as typed. No Basic or HRA is made up for it.
+        amount = _q(_sum(rows, "earned_gross"))
+        if amount != _ZERO:
+            paid_from = _row_source(rows, "earned_gross")
+            if isinstance(paid_from, dict) and first.raw.get("actual_gross") is not None:
+                # The full-month rate beside it, for the payslip's Actual column.
+                paid_from["rate"] = _row_source(rows, "actual_gross")
+            lines.append(line(*_GROSS_LINE, "earning", amount, paid_from))
+    elif _present(rows, "earned_gross"):
         cell_diff = _sum(rows, "earned_gross") - sum(
             (_sum(rows, f"earned_{p}") for p in EARNING_PARTS), _ZERO
         )
         amount = _q(_sum(rows, "earned_gross")) - parts_total
         if abs(cell_diff) > _CELL_TOLERANCE and amount != _ZERO:
-            source = _row_source(rows, "earned_gross")
+            gross_source = _row_source(rows, "earned_gross")
             lines.append(
                 line(
                     "GROSS_DIFF",
                     "Difference in the register's gross",
                     "earning",
                     amount,
-                    {"total": source, "rule": "earned Gross Salary - its four earned parts"},
+                    {"total": gross_source, "rule": "earned Gross Salary - its four earned parts"},
                 )
             )
             codes.add("GROSS_DIFF")
+    for code, name, k in _EXTRA_EARNING_LINES:
+        amount = _q(_sum(rows, k))
+        if amount != _ZERO:
+            lines.append(line(code, name, "earning", amount, _row_source(rows, k)))
     gross_earnings = sum((Decimal(item["amount"]) for item in lines), _ZERO)
 
     # Deductions: each cell; TDS is never a line, only the payslip's tds.
     tds = _q(_sum(rows, "tds"))
     deduction_cells = tds
     deduction_lines: list[dict[str, Any]] = []
-    for code, name, k in _DEDUCTION_LINES:
+    for code, name, k in (*_DEDUCTION_LINES, *_EXTRA_DEDUCTION_LINES):
         amount = _q(_sum(rows, k))
         deduction_cells += amount
         if amount != _ZERO:
             deduction_lines.append(line(code, name, "deduction", amount, _row_source(rows, k)))
     if _present(rows, "total_deduction"):
         cell_diff = _sum(rows, "total_deduction") - sum(
-            (_sum(rows, k) for k in DEDUCTION_KEYS), _ZERO
+            (_sum(rows, k) for k in (*DEDUCTION_KEYS, *_EXTRA_DEDUCTION_KEYS)), _ZERO
         )
         amount = _q(_sum(rows, "total_deduction")) - deduction_cells
         if abs(cell_diff) > _CELL_TOLERANCE and amount != _ZERO:
@@ -667,7 +723,15 @@ def _build_payslip(
         amount = _q(_sum(rows, k))
         if amount != _ZERO:
             employer_total += amount
-            lines.append(line(code, name, "employer_contribution", amount, _row_source(rows, k)))
+            lines.append(
+                line(
+                    code,
+                    name.format(system=source.name),
+                    "employer_contribution",
+                    amount,
+                    _row_source(rows, k),
+                )
+            )
 
     # What reached the bank, and the steps from net salary to it.
     net_pay = _ZERO
@@ -798,7 +862,7 @@ def _build_payslip(
 
     zero_row = all(not row.money(k) for row in rows for k in _PAID_KEYS)
     details: dict[str, Any] = {
-        "system": SYSTEM,
+        "system": source.name,
         "file": first.file,
         "sheet": first.sheet,
         "rows": [row.row for row in rows],
@@ -996,6 +1060,7 @@ class _SalaryContext:
     first_month: tuple[int, int]
     last_month: tuple[int, int]
     month_set: set[tuple[int, int]]
+    source: Source = FACTOHR
 
 
 def _observations(
@@ -1154,7 +1219,7 @@ def _segments(
     return segments
 
 
-def _reason(segment: Segment) -> str:
+def _reason(segment: Segment, source: Source = FACTOHR) -> str:
     first = segment.months[0]
     last = segment.months[-1]
 
@@ -1162,7 +1227,7 @@ def _reason(segment: Segment) -> str:
         year, month = key.split("-")
         return _label(int(year), int(month))
 
-    text_ = f"factoHR payroll register {label(first)}"
+    text_ = f"{source.register} {label(first)}"
     if last != first:
         text_ += f" {_EN_DASH} {label(last)}"
     if segment.notes:
@@ -1218,7 +1283,7 @@ async def _resolve_segment(
             ],
             structure_id=ctx.structure.id,
             effective_from=segment.start,
-            revision_reason=_reason(segment),
+            revision_reason=_reason(segment, ctx.source),
         )
     except ValidationError as exc:
         issues.append(
@@ -1374,13 +1439,13 @@ async def _plan_salaries(
                 last.notes = [n for n in last.notes if not n.startswith("In force at least")]
                 result.live_new_reason = _redated_reason(
                     live.reason,
-                    "Start date as in the Employee Detail; paid at this rate in every factoHR "
-                    f"payroll register from {first_label}.",
+                    f"Start date as in {ctx.source.people_record}; paid at this rate in every "
+                    f"{ctx.source.register} from {first_label}.",
                 )
             else:
                 result.live_new_reason = _redated_reason(
                     live.reason,
-                    "Start date from the factoHR payroll registers: first paid at this rate in "
+                    f"Start date from the {ctx.source.registers}: first paid at this rate in "
                     f"{first_label}.",
                 )
             result.live_new_from = last.start
@@ -1390,7 +1455,7 @@ async def _plan_salaries(
             result.live_new_from = max(live.effective_from, after_last)
             result.live_new_reason = _redated_reason(
                 live.reason,
-                f"Not in the factoHR payroll registers (last: {_label(*ctx.last_month)}); dated "
+                f"Not in the {ctx.source.registers} (last: {_label(*ctx.last_month)}); dated "
                 "after them until the real date is set.",
             )
             issues.append(
@@ -1548,8 +1613,12 @@ async def plan(
     months: list[RegisterMonth],
     *,
     legal_entity_id: uuid.UUID | None = None,
+    source: Source = FACTOHR,
 ) -> ImportPlan:
-    """Everything the import would write, checked, without writing anything."""
+    """Everything the import would write, checked, without writing anything.
+
+    `source` names the payroll the months were paid on (factoHR unless said).
+    """
     issues: list[Issue] = []
     files: list[RegisterFile] = []
     dated = [m for m in months if m.year]
@@ -1698,6 +1767,7 @@ async def plan(
                 projects=projects,
                 unmatched_accounts=unmatched_accounts,
                 issues=issues,
+                source=source,
             )
             mp.payslips.append(slip)
             if len(rows) > 1:
@@ -1770,6 +1840,7 @@ async def plan(
             first_month=(dated[0].year, dated[0].month),
             last_month=(dated[-1].year, dated[-1].month),
             month_set={(m.year, m.month) for m in dated},
+            source=source,
         )
         if structure is not None and not missing:
             salaries = await _plan_salaries(
@@ -1802,6 +1873,7 @@ async def plan(
         issues=issues,
         people=people_summary,
         planned_at=datetime.now(UTC),
+        source=source,
         _live_objects=live_objects,
     )
 
@@ -1907,6 +1979,7 @@ async def apply(
         return p
     tenant_id, user_id = p.tenant_id, p.user_id
     at = datetime.now(UTC)
+    src = p.source
 
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
@@ -1952,7 +2025,7 @@ async def apply(
                 changes={
                     "employee_id": str(person.id),
                     "deleted": person_salary.live_before,
-                    "replaced_by": "factoHR payroll registers",
+                    "replaced_by": src.registers,
                     "reason": (
                         "The registers are the payroll record up to the last month paid there; "
                         "this revision was to be corrected from payroll history."
@@ -1960,7 +2033,7 @@ async def apply(
                 },
                 summary=(
                     f"Salary revision from {live_obj.effective_from.isoformat()} replaced for "
-                    f"{person.code} by the factoHR payroll registers"
+                    f"{person.code} by the {src.registers}"
                 ),
                 request=request,
                 flush=False,
@@ -1984,10 +2057,10 @@ async def apply(
                     "employee_id": str(person.id),
                     "before": person_salary.live_before,
                     "after": person_salary.live_after,
-                    "reason": "dated from the factoHR payroll registers",
+                    "reason": f"dated from the {src.registers}",
                 },
                 summary=(
-                    f"Salary revision for {person.code} dated from the factoHR payroll registers: "
+                    f"Salary revision for {person.code} dated from the {src.registers}: "
                     f"{old_from.isoformat()} to {person_salary.live_new_from.isoformat()}"
                 ),
                 request=request,
@@ -2013,14 +2086,14 @@ async def apply(
                     "reason": salary.revision_reason,
                     "typed_amounts": manual_summary(resolved),
                     "source": {
-                        "system": SYSTEM,
+                        "system": src.name,
                         "files": list(segment.files),
                         "months": list(segment.months),
                     },
                 },
                 summary=(
                     f"Salary from {segment.start.isoformat()} recorded for {person.code} from the "
-                    "factoHR payroll registers"
+                    f"{src.registers}"
                 ),
                 request=request,
                 flush=False,
@@ -2063,10 +2136,10 @@ async def apply(
             input_notices=[],
             employee_scope=[],
             included_sources=None,
-            reason="Imported from factoHR: " + ", ".join(f.name for f in mp.files),
+            reason=f"Imported from {src.name}: " + ", ".join(f.name for f in mp.files),
             origin=RUN_ORIGIN_IMPORTED,
             import_details={
-                "system": SYSTEM,
+                "system": src.name,
                 "imported_at": at.isoformat(),
                 "imported_by_user_id": str(user_id),
                 "files": file_rows,
@@ -2081,7 +2154,7 @@ async def apply(
         run_ids.append(run.id)
         changes = {
             "origin": RUN_ORIGIN_IMPORTED,
-            "system": SYSTEM,
+            "system": src.name,
             "period": f"{mp.month}/{mp.year}",
             "files": [{"name": f.name, "sha256": f.sha256} for f in mp.files],
             "payslips": len(mp.payslips),
@@ -2096,7 +2169,9 @@ async def apply(
             entity_id=run.id,
             actor=user,
             changes=changes,
-            summary=f"Imported the {mp.label} payroll from factoHR ({len(mp.payslips)} payslips)",
+            summary=(
+                f"Imported the {mp.label} payroll from {src.name} ({len(mp.payslips)} payslips)"
+            ),
             request=request,
             flush=False,
         )
@@ -2108,7 +2183,7 @@ async def apply(
             entity_id=run.id,
             actor=user,
             changes={"origin": RUN_ORIGIN_IMPORTED, "status": PayrollRunStatus.PAID.value},
-            summary="Locked on import: figures as paid on factoHR",
+            summary=f"Locked on import: figures as paid on {src.name}",
             request=request,
             flush=False,
         )
@@ -2129,7 +2204,7 @@ async def apply(
         entity_id=None,
         actor=user,
         changes={
-            "system": SYSTEM,
+            "system": src.name,
             "legal_entity_id": str(p.legal_entity_id),
             "months": [mp.key for mp in p.months],
             "runs": [str(r) for r in run_ids],
@@ -2143,7 +2218,7 @@ async def apply(
             ],
         },
         summary=(
-            f"Imported {len(run_ids)} months of factoHR payroll ({len(values)} payslips) and "
+            f"Imported {len(run_ids)} months of {src.name} payroll ({len(values)} payslips) and "
             f"{created} salary revisions"
         ),
         request=request,
@@ -2185,7 +2260,7 @@ async def undo_imported_run(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
-                "Only a month imported from factoHR can be undone this way. A run AskMiraa "
+                "Only a month imported from another payroll can be undone this way. A run AskMiraa "
                 "computed follows its own lifecycle."
             ),
         )
@@ -2208,6 +2283,7 @@ async def undo_imported_run(
         "files": [f.get("name") for f in (run.import_details or {}).get("files", [])],
     }
     label = _label(run.period_year, run.period_month)
+    system = (run.import_details or {}).get("system") or SYSTEM
     deleted_id = run.id
     # Bulk statements: both rows were reached through a tenant-scoped read.
     await session.execute(delete(Payslip).where(Payslip.run_id == deleted_id))
@@ -2220,7 +2296,7 @@ async def undo_imported_run(
         entity_id=deleted_id,
         actor=user,
         changes=snapshot,
-        summary=f"Undid the {label} payroll imported from factoHR ({count} payslips removed)",
+        summary=f"Undid the {label} payroll imported from {system} ({count} payslips removed)",
         request=request,
     )
     await session.commit()
@@ -2354,7 +2430,7 @@ def preview(p: ImportPlan) -> dict[str, Any]:
         categories[issue.level][issue.category] = categories[issue.level].get(issue.category, 0) + 1
 
     return {
-        "system": SYSTEM,
+        "system": p.source.name,
         "applied": p.applied,
         "dry_run": p.dry_run,
         "legal_entity_id": str(p.legal_entity_id) if p.legal_entity_id else None,
@@ -2393,7 +2469,7 @@ def issues_xlsx(p: ImportPlan) -> bytes:
     readme.title = "Read me"
     report = preview(p)
     lines = [
-        ["factoHR payroll history: import check"],
+        [f"{p.source.name} payroll history: import check"],
         [f"Company: {p.legal_entity_name}"],
         [f"Checked: {p.planned_at.isoformat(timespec='seconds')}"],
         [f"Files: {len(p.files)}; months: {len(p.months)}; payslips: {report['payslips']}"],
