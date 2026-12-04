@@ -40,6 +40,7 @@ from app.models.leave import (
     LeaveRequestStatus,
     LeaveType,
 )
+from app.models.notifications import Channel, DigestMode
 from app.models.org import Location
 from app.models.tenant import Tenant
 from app.models.user import User
@@ -96,6 +97,14 @@ dispatch.register_event(
     "Leave cancelled: {employee_name}",
     "{employee_name}'s {leave_type} for {start_date} to {end_date} was cancelled by "
     "{cancelled_by}.",
+)
+dispatch.register_event(
+    "leave.marked",
+    "{leave_type} marked for {dates}",
+    "{marked_by} marked {dates} as {leave_type} on your attendance: {days} day(s) taken from "
+    "your balance.",
+    # Like a leave decision: the person hears of it at once, in the app and by email.
+    preferences={Channel.EMAIL: DigestMode.IMMEDIATE, Channel.IN_APP: DigestMode.IMMEDIATE},
 )
 
 
@@ -876,13 +885,37 @@ def _read(
 # ── Requests ────────────────────────────────────────────────────────────────
 
 
+def _for_hr(problem: str, name: str) -> str:
+    """A refusal reworded for HR marking somebody else's leave."""
+    if problem.startswith("You already have a pending or approved request"):
+        # A request waiting on these days is their manager's to decide.
+        return (
+            f"{name} already has leave approved, or a request waiting with their manager, "
+            "on these dates."
+        )
+    if problem.startswith("No balance is available"):
+        return (
+            f"{name} has no balance of this leave type, so it cannot be marked. Credit days "
+            "with Adjust balance first."
+        )
+    return problem.replace("You have ", f"{name} has ", 1)
+
+
 async def _assess(
     session: AsyncSession,
     user: User,
     employee: Employee,
     payload: LeaveRequestCreate,
     today: date,
+    *,
+    by_hr: bool = False,
 ) -> tuple[engine.DayCount, engine.Assessment, engine.Balance | None, LeaveType, Decimal]:
+    """Every rule a request is held to.
+
+    `by_hr` is HR marking the leave itself (`mark`): HR is the one notice is
+    given to and the one a document would be shown to, so neither is asked
+    for. The balance, the working days and the overlap rules still hold.
+    """
     leave_type = await _leave_type(session, user, payload.leave_type_id)
     attachments.require_leave_document_key(user, payload.document_url)
     weekly_offs = await _weekly_off_check(
@@ -911,7 +944,7 @@ async def _assess(
         # `policy.allows_negative_balance` is no longer honoured: leave is
         # applied only against a balance (see `engine.assess_request`).
         rules = engine.PolicyRules(
-            min_notice_days=policy.min_notice_days,
+            min_notice_days=0 if by_hr else policy.min_notice_days,
             max_consecutive_days=policy.max_consecutive_days,
         )
     elif leave_type.is_comp_off:
@@ -962,13 +995,18 @@ async def _assess(
         today=today,
         half_day=payload.is_half_day,
         allows_half_day=leave_type.allows_half_day,
-        requires_document=leave_type.requires_document,
+        requires_document=leave_type.requires_document and not by_hr,
         has_document=bool(payload.document_url),
         rules=rules,
         balance=balance,
         overlapping=overlapping,
         needs_balance=not day_off,
     )
+    if by_hr:
+        # Worded for HR, about somebody else. A request waiting on these days
+        # is their manager's to decide; HR does not see or decide it.
+        assessment.problems = [_for_hr(p, _name(employee)) for p in assessment.problems]
+        assessment.warnings = [w for w in assessment.warnings if not w.startswith("These dates")]
     if day_off:
         assessment.warnings.append(
             f"Once approved, these days are marked {leave_type.name} in attendance and paid. "
@@ -1001,23 +1039,33 @@ async def _assess(
 
 
 async def preview(
-    session: AsyncSession, user: User, payload: LeaveRequestCreate
+    session: AsyncSession, user: User, payload: LeaveRequestCreate, *, by_hr: bool = False
 ) -> LeavePreviewRead:
-    """What a request would cost and whether it would be accepted, without saving it."""
-    employee_id = permissions.resolve_employee(
-        user, payload.employee_id, detail="Only HR can request leave on somebody's behalf."
-    )
-    employee = await _employee(session, user, employee_id)
+    """What a request would cost and whether it would be accepted, without saving it.
+
+    `by_hr`: what HR marking it (`mark`) would do. Nobody is asked to approve.
+    """
+    if by_hr:
+        employee = await _employee_hr_marks(session, user, payload)
+    else:
+        employee_id = permissions.resolve_employee(
+            user, payload.employee_id, detail="Only HR can request leave on somebody's behalf."
+        )
+        employee = await _employee(session, user, employee_id)
     today = await today_for(session, user, employee)
     count, assessment, balance, _, projected = await _assess(
-        session, user, employee, payload, today
+        session, user, employee, payload, today, by_hr=by_hr
     )
-    approvers = await approvers_for(
-        session,
-        user,
-        employee,
-        days=count.total,
-        leave_type_id=payload.leave_type_id,
+    approvers = (
+        []
+        if by_hr
+        else await approvers_for(
+            session,
+            user,
+            employee,
+            days=count.total,
+            leave_type_id=payload.leave_type_id,
+        )
     )
     return LeavePreviewRead(
         total_days=count.total,
@@ -1111,6 +1159,186 @@ async def apply(
         commit=False,
         approval=ApprovalRef("leave", leave.id),
     )
+    await session.commit()
+    await session.refresh(leave)
+    return _read(leave, employee, leave_type, user, today)
+
+
+async def _employee_hr_marks(
+    session: AsyncSession, user: User, payload: LeaveRequestCreate
+) -> Employee:
+    """Whose leave HR is marking, once it is clear HR may mark it.
+
+    The same rule as marking attendance: HR marks anybody else's days, and its
+    own only when nobody stands above it. Otherwise it is a request, under Leave.
+    """
+    from app.services.attendance import service as attendance
+
+    if not permissions.is_hr(user):
+        raise permissions.forbidden("Only HR can mark leave directly.")
+    employee_id = payload.employee_id or user.employee_id
+    if employee_id is None:
+        raise _unprocessable("Choose whose leave to mark.")
+    if not await attendance.applies_directly(session, user, employee_id):
+        raise permissions.forbidden(
+            "Your own leave goes to your manager. Request it under Leave instead."
+        )
+    employee = await _employee(session, user, employee_id)
+    if employee.status is EmploymentStatus.EXITED:
+        raise _unprocessable("Leave cannot be marked for somebody who has left.")
+    return employee
+
+
+async def mark(
+    session: AsyncSession,
+    user: User,
+    payload: LeaveRequestCreate,
+    *,
+    request: Request | None = None,
+) -> LeaveRequestRead:
+    """HR marks leave on somebody's days: taken from their balance and approved at once.
+
+    Held to the same rules as a request (a balance, working days, no overlap
+    with other leave), but nobody is asked: HR's mark is the decision, as when
+    HR marks a day Full day or Absent. The leave, the balance it takes, the
+    attendance it changes and the closing of any correction waiting on those
+    days are one transaction with the audit row. A payroll-locked day is
+    refused rather than left showing what it showed before.
+    """
+    from app.services.attendance import service as attendance
+
+    employee = await _employee_hr_marks(session, user, payload)
+    today = await today_for(session, user, employee)
+    count, assessment, _, leave_type, _ = await _assess(
+        session, user, employee, payload, today, by_hr=True
+    )
+    if not assessment.allowed:
+        raise _unprocessable(" ".join(assessment.problems))
+    if payload.document_url:
+        await attachments.require_stored(payload.document_url)
+    lock = await attendance._any_lock_overlapping(
+        session, user, payload.start_date, payload.end_date
+    )
+    if lock is not None:
+        raise _conflict(
+            f"Attendance for {lock.period_start:%d %b %Y} to {lock.period_end:%d %b %Y} is locked "
+            "for payroll. Unlock it under Attendance → Periods, with a reason, before marking "
+            "leave in it."
+        )
+
+    now = datetime.now(UTC)
+    note = (payload.reason or "").strip() or None
+    decision = "Marked by HR" + (f": {note}" if note else "")
+    leave = LeaveRequest(
+        tenant_id=user.tenant_id,
+        employee_id=employee.id,
+        leave_type_id=leave_type.id,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        total_days=count.total,
+        is_half_day=payload.is_half_day,
+        half_day_session=payload.half_day_session,
+        reason=note,
+        document_url=payload.document_url,
+        status=LeaveRequestStatus.APPROVED,
+        # One step, already decided, so the request reads like any other:
+        # who approved it, when and why.
+        approval_chain=[
+            {
+                "step": 1,
+                "role": "hr",
+                "approver_user_id": str(user.id),
+                "approver_employee_id": str(user.employee_id) if user.employee_id else None,
+                "approver_name": user.full_name,
+                "status": "approved",
+                "decided_by_user_id": str(user.id),
+                "decided_by_name": user.full_name,
+                "decided_at": now.isoformat(),
+                "note": decision,
+                "escalate_after_hours": None,
+                engine.MARKED_BY_HR: True,
+            }
+        ],
+        decided_by_user_id=user.id,
+        decided_at=now,
+        decision_note=decision,
+    )
+    session.add(leave)
+    await session.flush()
+    if leave_type.marks_day_as is None:
+        await _post_to_ledger(
+            session,
+            user,
+            employee,
+            leave_type.id,
+            payload.start_date.year,
+            used_delta=engine.days(count.total),
+            today=today,
+        )
+
+    await audit.record(
+        session,
+        tenant_id=user.tenant_id,
+        action=AuditAction.CREATE,
+        entity_type="leave_request",
+        entity_id=leave.id,
+        actor=user,
+        changes={
+            "employee_id": str(employee.id),
+            "leave_type": leave_type.code,
+            "start_date": payload.start_date.isoformat(),
+            "end_date": payload.end_date.isoformat(),
+            "total_days": str(count.total),
+            "half_day_session": payload.half_day_session,
+            "status": "approved",
+            "marked_by_hr": True,
+        },
+        summary=(
+            f"Marked {engine.days_text(count.total)} day(s) of {leave_type.name} for "
+            f"{_name(employee)}, approved at once"
+        ),
+        request=request,
+    )
+    # HR's mark is the decision on those days: a correction waiting on one of
+    # them would otherwise be approved later and, as the newer decision, win.
+    for day in count.working_dates:
+        if day <= today:
+            await attendance._close_waiting_requests(
+                session,
+                user,
+                employee_id=employee.id,
+                attendance_date=day,
+                reason=f"marked as {leave_type.name}",
+                request=request,
+            )
+    await _sync_attendance(session, user, leave, today)
+
+    applicant = await session.scalar(
+        tenant_scoped(
+            select(User.id).where(User.employee_id == employee.id, User.is_active.is_(True)),
+            User,
+            user,
+        )
+    )
+    if applicant is not None and applicant != user.id:
+        await dispatch.notify(
+            session,
+            tenant_id=user.tenant_id,
+            event_key="leave.marked",
+            recipient_user_ids=[applicant],
+            payload={
+                "leave_type": leave_type.name,
+                "dates": (
+                    f"{payload.start_date:%d %b %Y}"
+                    if payload.start_date == payload.end_date
+                    else f"{payload.start_date:%d %b %Y} to {payload.end_date:%d %b %Y}"
+                )
+                + (" (half day)" if payload.is_half_day else ""),
+                "days": engine.days_text(count.total),
+                "marked_by": user.full_name,
+            },
+            commit=False,
+        )
     await session.commit()
     await session.refresh(leave)
     return _read(leave, employee, leave_type, user, today)

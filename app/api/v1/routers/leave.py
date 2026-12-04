@@ -30,6 +30,7 @@ from app.schemas.leave import (
     HolidayCopyRequest,
     HolidayCopyResult,
     HolidayCreate,
+    HolidayLockRead,
     HolidayRead,
     HolidayUpdate,
     LeaveAttachmentRead,
@@ -228,6 +229,14 @@ async def set_holiday_calendar(
     return await holiday_calendar.set_calendar(
         session, user, project_id, payload, year=year, request=request
     )
+
+
+@router.get("/holiday-locks", response_model=list[HolidayLockRead], dependencies=HR_ONLY)
+async def list_holiday_locks(user: CurrentUser, session: DbSession) -> list[HolidayLockRead]:
+    """Days a holiday can no longer be added to, moved into or removed from:
+    attendance locked for payroll (every company) and months whose payroll is
+    approved (that company). Any other day, past ones included, is open."""
+    return await holiday_calendar.holiday_locks(session, user)
 
 
 @router.post("/holidays/copy", response_model=HolidayCopyResult, dependencies=HR_ONLY)
@@ -446,6 +455,27 @@ async def create_request(
     payload: LeaveRequestCreate, user: CurrentUser, session: DbSession, request: Request
 ) -> LeaveRequestRead:
     return await leave_service.apply(session, user, payload, request=request)
+
+
+@router.post("/requests/mark/preview", response_model=LeavePreviewRead, dependencies=HR_ONLY)
+async def preview_mark(
+    payload: LeaveRequestCreate, user: CurrentUser, session: DbSession
+) -> LeavePreviewRead:
+    """What HR marking this leave would take from the balance, without saving it."""
+    return await leave_service.preview(session, user, payload, by_hr=True)
+
+
+@router.post(
+    "/requests/mark",
+    response_model=LeaveRequestRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=HR_ONLY,
+)
+async def mark_leave(
+    payload: LeaveRequestCreate, user: CurrentUser, session: DbSession, request: Request
+) -> LeaveRequestRead:
+    """HR marks leave on somebody's days: from their balance, approved at once."""
+    return await leave_service.mark(session, user, payload, request=request)
 
 
 @router.get("/requests", response_model=Page[LeaveRequestRead])

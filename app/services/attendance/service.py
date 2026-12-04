@@ -62,6 +62,7 @@ from app.services.attendance.computation import (
     attendance_window,
     compute_day,
 )
+from app.services.leave.engine import is_marked_by_hr
 from app.services.leave.holidays import holiday_records_for_employees, holidays_for_employees
 from app.services.notifications.dispatch import notify, register_event
 
@@ -445,9 +446,15 @@ class UnpaidLeaveSpan:
 
 async def _leave_days_for(
     session: AsyncSession, user: User, employee_id: uuid.UUID, start: date, end: date
-) -> tuple[dict[date, tuple[bool, bool]], list[UnpaidLeaveSpan], dict[date, AttendanceStatus]]:
-    """Approved leave by date → `(is_half_day, is_paid)`, the unpaid spans, and
-    the dates an approved Holiday or Week off request marks as such.
+) -> tuple[
+    dict[date, tuple[bool, bool]],
+    list[UnpaidLeaveSpan],
+    dict[date, AttendanceStatus],
+    dict[date, datetime],
+]:
+    """Approved leave by date → `(is_half_day, is_paid)`, the unpaid spans, the
+    dates an approved Holiday or Week off request marks as such, and when HR
+    last marked leave on each date itself (`leave.service.mark`).
 
     Two half days on one date (a first half and a second half) are one full
     day: on leave if both halves are paid, loss of pay if neither is, and a
@@ -468,7 +475,14 @@ async def _leave_days_for(
     result: dict[date, tuple[bool, bool]] = {}
     unpaid: list[UnpaidLeaveSpan] = []
     marked: dict[date, AttendanceStatus] = {}
+    hr_marked: dict[date, datetime] = {}
     for leave, leave_type in (await session.execute(stmt)).all():
+        if leave.decided_at is not None and is_marked_by_hr(leave.approval_chain):
+            cursor = max(leave.start_date, start)
+            while cursor <= min(leave.end_date, end):
+                if cursor not in hr_marked or hr_marked[cursor] < leave.decided_at:
+                    hr_marked[cursor] = leave.decided_at
+                cursor += timedelta(days=1)
         if leave_type.marks_day_as is not None:
             status = (
                 AttendanceStatus.HOLIDAY
@@ -506,7 +520,7 @@ async def _leave_days_for(
                     entry = (False, False)
             result[cursor] = entry
             cursor += timedelta(days=1)
-    return result, unpaid, marked
+    return result, unpaid, marked, hr_marked
 
 
 def _sandwiched_unpaid_days(spans: list[UnpaidLeaveSpan], is_off: Any) -> set[date]:
@@ -649,10 +663,18 @@ async def recompute_range(
             continue
         zone = zones.get(employee_id, UTC)
 
-        leave, unpaid_spans, marked_off = await _leave_days_for(
+        leave, unpaid_spans, marked_off, hr_marked_leave = await _leave_days_for(
             session, user, employee_id, first, last
         )
         regularisations = await _regularisations_for(session, user, employee_id, first, last)
+        # A correction or a manual mark beats leave on the same day: leave a
+        # manager approves after HR marked the day leaves HR's mark standing.
+        # Leave HR marks itself is HR's newer decision, so it replaces a mark
+        # or correction from before it (and a later one replaces the leave).
+        for day, leave_at in hr_marked_leave.items():
+            earlier = regularisations.get(day)
+            if earlier is not None and earlier.decided_at and earlier.decided_at < leave_at:
+                del regularisations[day]
         employee_holidays = holidays.get(employee_id, {})
 
         def is_off(day: date, employee_id: uuid.UUID = employee_id) -> bool:

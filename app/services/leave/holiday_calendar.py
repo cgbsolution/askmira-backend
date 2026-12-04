@@ -13,15 +13,20 @@ project's people have no holidays. HR can copy the company's holidays onto the
 project's own list as they are switched off, and one project's calendar to
 another, so a client's list is set up once and changed only where it differs.
 
-Past holidays are not edited or deleted here. Attendance and payroll may
-already have paid them; changing one is a correction to closed months, which
-is not a calendar edit.
+A holiday on a day already over (a back-dated one, say a state holiday
+declared late) may be added, moved or removed until that day is final: until
+it is in an attendance period locked for payroll, or in a month whose payroll
+is approved for the company it covers. The people it covers then have that
+day's attendance worked out again in the same transaction, so pay follows. A
+final day is changed only through an audited unlock, or an arrear.
 """
 
 from __future__ import annotations
 
+import calendar
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import date
 
 from fastapi import HTTPException, Request, status
@@ -30,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import permissions
 from app.core.deps import tenant_scoped
+from app.models.attendance import AttendancePeriodLock
 from app.models.audit import AuditAction
 from app.models.employee import Employee, EmploymentStatus
 from app.models.leave import (
@@ -39,6 +45,7 @@ from app.models.leave import (
     ProjectHolidayRule,
 )
 from app.models.org import LegalEntity, Location
+from app.models.payroll import PayrollRun, PayrollRunStatus, PayrollRunType
 from app.models.timesheets import Project
 from app.models.user import User
 from app.schemas.leave import (
@@ -48,6 +55,7 @@ from app.schemas.leave import (
     HolidayCopyResult,
     HolidayCreate,
     HolidayLayersFrom,
+    HolidayLockRead,
     HolidayRead,
     HolidayUpdate,
     OptionalHolidaysRead,
@@ -310,6 +318,22 @@ async def list_holidays(
         )
         for h in holidays
     ]
+    if is_hr and rows:
+        # Which can still be changed: HR's row actions follow it.
+        closed = await _closed(session, user, date(year, 1, 1), date(year, 12, 31))
+        if closed.locks or closed.runs:
+            project_companies = dict(
+                (
+                    await session.execute(
+                        tenant_scoped(select(Project.id, Project.legal_entity_id), Project, user)
+                    )
+                ).all()
+            )
+            for row in rows:
+                company = row.legal_entity_id or (
+                    project_companies.get(row.project_id) if row.project_id else None
+                )
+                row.locked = closed.reason(row.holiday_date, company) is not None
 
     if state_code:
         code = state_code.upper()
@@ -436,6 +460,265 @@ def _on_calendar(project: Project | None) -> str:
     return f" for {project.name}" if project is not None else ""
 
 
+# ── Days already worked out ─────────────────────────────────────────────────
+
+#: A regular run in these statuses makes its month's pay final: approval is the lock.
+_FINAL_RUNS = (PayrollRunStatus.APPROVED, PayrollRunStatus.PAID)
+
+
+@dataclass(frozen=True)
+class _Closed:
+    """Attendance periods locked for payroll, and months whose payroll is approved."""
+
+    #: Active attendance locks, as (first day, last day). They hold every company.
+    locks: list[tuple[date, date]]
+    #: (year, month) → {legal entity: its name} with an approved regular run.
+    runs: dict[tuple[int, int], dict[uuid.UUID, str]]
+
+    def reason(self, on: date, entity_id: uuid.UUID | None) -> str | None:
+        """Why a holiday on this day, for this company (None: every company), is
+        final; None while it may still change."""
+        for start, end in self.locks:
+            if start <= on <= end:
+                return (
+                    f"Attendance for {start:%d %b %Y} to {end:%d %b %Y} is locked for payroll. "
+                    "Unlock it under Attendance → Periods & payroll lock first (the unlock "
+                    "is audited), then try again."
+                )
+        approved = self.runs.get((on.year, on.month), {})
+        if entity_id is not None:
+            approved = {key: name for key, name in approved.items() if key == entity_id}
+        if approved:
+            return (
+                f"Payroll for {on:%B %Y} is approved for {', '.join(sorted(approved.values()))}, "
+                "so that month's pay is final."
+            )
+        return None
+
+
+async def _closed(session: AsyncSession, user: User, start: date, end: date) -> _Closed:
+    locks = (
+        await session.execute(
+            tenant_scoped(
+                select(AttendancePeriodLock.period_start, AttendancePeriodLock.period_end).where(
+                    AttendancePeriodLock.unlocked_at.is_(None),
+                    AttendancePeriodLock.period_start <= end,
+                    AttendancePeriodLock.period_end >= start,
+                ),
+                AttendancePeriodLock,
+                user,
+            )
+        )
+    ).all()
+    rows = (
+        await session.execute(
+            tenant_scoped(
+                select(
+                    PayrollRun.period_year,
+                    PayrollRun.period_month,
+                    PayrollRun.legal_entity_id,
+                    LegalEntity.name,
+                )
+                .join(LegalEntity, LegalEntity.id == PayrollRun.legal_entity_id)
+                .where(
+                    PayrollRun.run_type == PayrollRunType.REGULAR,
+                    PayrollRun.status.in_(_FINAL_RUNS),
+                    PayrollRun.period_year >= start.year,
+                    PayrollRun.period_year <= end.year,
+                ),
+                PayrollRun,
+                user,
+            )
+        )
+    ).all()
+    runs: dict[tuple[int, int], dict[uuid.UUID, str]] = {}
+    for year, month, entity_id, name in rows:
+        if (start.year, start.month) <= (year, month) <= (end.year, end.month):
+            runs.setdefault((year, month), {})[entity_id] = name
+    return _Closed(locks=[(first, last) for first, last in locks], runs=runs)
+
+
+async def _company_of(
+    session: AsyncSession, user: User, holiday: Holiday, project: Project | None = None
+) -> uuid.UUID | None:
+    """The one company a holiday's pay concerns: its own, or its project's.
+    None when it is for every company of the group."""
+    if holiday.legal_entity_id is not None:
+        return holiday.legal_entity_id
+    if holiday.project_id is None:
+        return None
+    if project is None or project.id != holiday.project_id:
+        project = await session.scalar(
+            tenant_scoped(select(Project).where(Project.id == holiday.project_id), Project, user)
+        )
+    return project.legal_entity_id if project is not None else None
+
+
+async def _require_open(
+    session: AsyncSession,
+    user: User,
+    holiday: Holiday,
+    *,
+    doing: str,
+    project: Project | None = None,
+) -> None:
+    """Refuse a change to a holiday whose day is final for payroll."""
+    on = holiday.holiday_date
+    reason = (await _closed(session, user, on, on)).reason(
+        on, await _company_of(session, user, holiday, project)
+    )
+    if reason is not None:
+        raise _conflict(f"A holiday on {on:%d %b %Y} cannot be {doing}. {reason}")
+
+
+def _snapshot(holiday: Holiday) -> Holiday:
+    """A detached copy of where and when a holiday applies, before an edit."""
+    return Holiday(
+        tenant_id=holiday.tenant_id,
+        name=holiday.name,
+        holiday_date=holiday.holiday_date,
+        year=holiday.year,
+        state_code=holiday.state_code,
+        location_id=holiday.location_id,
+        legal_entity_id=holiday.legal_entity_id,
+        project_id=holiday.project_id,
+        is_optional=holiday.is_optional,
+        is_paid=holiday.is_paid,
+    )
+
+
+async def _opted_in(session: AsyncSession, user: User, holiday_id: uuid.UUID) -> set[uuid.UUID]:
+    return set(
+        (
+            await session.scalars(
+                tenant_scoped(
+                    select(OptionalHolidaySelection.employee_id).where(
+                        OptionalHolidaySelection.holiday_id == holiday_id
+                    ),
+                    OptionalHolidaySelection,
+                    user,
+                )
+            )
+        ).all()
+    )
+
+
+async def _people_covered(
+    session: AsyncSession,
+    user: User,
+    holidays: Iterable[Holiday],
+    *,
+    opted_in: set[uuid.UUID],
+) -> set[uuid.UUID]:
+    """Whose day these holidays cover: by place for a mandatory one, the people
+    who opted in for an optional one — employed on the day either way."""
+    holidays = list(holidays)
+    if not holidays:
+        return set()
+    people = (
+        await session.execute(
+            tenant_scoped(
+                select(
+                    Employee.id,
+                    Employee.location_id,
+                    Location.state_code,
+                    Employee.legal_entity_id,
+                    Employee.project_id,
+                    Employee.date_of_joining,
+                    Employee.date_of_exit,
+                )
+                .outerjoin(Location, Location.id == Employee.location_id)
+                .where(
+                    Employee.deleted_at.is_(None),
+                    Employee.status != EmploymentStatus.PRE_JOINING,
+                ),
+                Employee,
+                user,
+            )
+        )
+    ).all()
+    rules = await project_rules(session, user)
+    covered: set[uuid.UUID] = set()
+    for employee_id, location_id, state, entity_id, project_id, joined, left in people:
+        for holiday in holidays:
+            on = holiday.holiday_date
+            if (joined is not None and joined > on) or (left is not None and left < on):
+                continue
+            if holiday.is_optional and employee_id not in opted_in:
+                continue
+            if holiday_applies(
+                holiday,
+                state_code=state,
+                location_id=location_id,
+                legal_entity_id=entity_id,
+                project_id=project_id,
+                rules=rules.get(project_id, []) if project_id else [],
+                include_optional=True,
+            ):
+                covered.add(employee_id)
+                break
+    return covered
+
+
+async def _rework_attendance(
+    session: AsyncSession,
+    user: User,
+    people: set[uuid.UUID],
+    days: Iterable[date],
+    *,
+    request: Request | None,
+) -> int | None:
+    """Work out again, in the caller's transaction, the attendance of the people
+    a holiday change touches on the days of it that are already over.
+
+    None when no such day is over (future days are worked out when they come);
+    otherwise how many people were covered.
+    """
+    from app.services.attendance import service as attendance
+
+    today = core.local_today()
+    over = sorted({day for day in days if day <= today})
+    if not over:
+        return None
+    if people:
+        await session.flush()
+        for day in over:
+            await attendance.recompute_range(
+                session,
+                user,
+                employee_ids=sorted(people),
+                start=day,
+                end=day,
+                request=request,
+                commit=False,
+            )
+    return len(people)
+
+
+async def holiday_locks(session: AsyncSession, user: User) -> list[HolidayLockRead]:
+    """Every span a holiday can no longer be added to: attendance periods
+    locked for payroll (every company), and months whose payroll is approved
+    (that company)."""
+    closed = await _closed(session, user, date(2000, 1, 1), date(2100, 12, 31))
+    spans = [
+        HolidayLockRead(start=start, end=end, reason="Locked for payroll")
+        for start, end in sorted(closed.locks)
+    ]
+    for (year, month), companies in sorted(closed.runs.items()):
+        first = date(year, month, 1)
+        last = date(year, month, calendar.monthrange(year, month)[1])
+        for entity_id, name in sorted(companies.items(), key=lambda item: item[1]):
+            spans.append(
+                HolidayLockRead(
+                    start=first,
+                    end=last,
+                    legal_entity_id=entity_id,
+                    reason=f"Payroll approved for {name}",
+                )
+            )
+    return spans
+
+
 async def create_holiday(
     session: AsyncSession, user: User, payload: HolidayCreate, *, request: Request | None = None
 ) -> HolidayRead:
@@ -465,8 +748,21 @@ async def create_holiday(
         is_optional=payload.is_optional,
         is_paid=payload.is_paid,
     )
+    await _require_open(session, user, holiday, doing="added", project=project)
     session.add(holiday)
     await session.flush()
+    # A back-dated holiday: the day its people were marked present or absent
+    # is a holiday now. Nobody has opted in to a new optional one yet.
+    reworked = await _rework_attendance(
+        session,
+        user,
+        await _people_covered(session, user, [holiday], opted_in=set()),
+        [holiday.holiday_date],
+        request=request,
+    )
+    changes = payload.model_dump(mode="json")
+    if reworked is not None:
+        changes["attendance_recomputed_for"] = reworked
     await audit.record(
         session,
         tenant_id=user.tenant_id,
@@ -474,21 +770,15 @@ async def create_holiday(
         entity_type="holiday",
         entity_id=holiday.id,
         actor=user,
-        changes=payload.model_dump(mode="json"),
+        changes=changes,
         summary=f"Added holiday {payload.name} on {payload.holiday_date}{_on_calendar(project)}",
         request=request,
     )
     await session.commit()
     await session.refresh(holiday)
-    return await _view(session, user, holiday)
-
-
-def _refuse_past(holiday_date: date, today: date) -> None:
-    if holiday_date < today:
-        raise _conflict(
-            "This holiday has already passed, and attendance and payroll may already "
-            "reflect it. Past holidays are not edited here."
-        )
+    read = await _view(session, user, holiday)
+    read.attendance_recomputed_for = reworked
+    return read
 
 
 async def update_holiday(
@@ -500,8 +790,9 @@ async def update_holiday(
     request: Request | None = None,
 ) -> HolidayRead:
     holiday = await _one(session, user, holiday_id)
-    today = core.local_today()
-    _refuse_past(holiday.holiday_date, today)
+    await _require_open(session, user, holiday, doing="changed")
+    was = _snapshot(holiday)
+    was_opted_in = await _opted_in(session, user, holiday.id) if holiday.is_optional else set()
     before = {
         "name": holiday.name,
         "holiday_date": holiday.holiday_date.isoformat(),
@@ -514,7 +805,6 @@ async def update_holiday(
     }
 
     new_date = payload.holiday_date or holiday.holiday_date
-    _refuse_past(new_date, today)
     state_code, location_id = holiday.state_code, holiday.location_id
     if payload.scope == "national":
         state_code, location_id = None, None
@@ -553,6 +843,17 @@ async def update_holiday(
         project_id=project_id,
         exclude=holiday.id,
     )
+    after = _snapshot(holiday)
+    after.holiday_date = new_date
+    after.legal_entity_id = legal_entity_id
+    after.project_id = project_id
+    await _require_open(
+        session,
+        user,
+        after,
+        doing="changed" if new_date == was.holiday_date else "moved there",
+        project=project,
+    )
 
     if payload.name is not None:
         holiday.name = payload.name.strip()
@@ -587,6 +888,23 @@ async def update_holiday(
     if holiday.is_optional:
         dropped += await _drop_opt_ins_out_of_scope(session, user, holiday)
 
+    # Whoever it covered before or covers now, on the old day and the new one,
+    # where those days are over. Opt-ins dropped above no longer match the new
+    # scope, so the old opt-ins serve for both.
+    reworked = await _rework_attendance(
+        session,
+        user,
+        await _people_covered(session, user, [was, holiday], opted_in=was_opted_in),
+        [was.holiday_date, new_date],
+        request=request,
+    )
+    changes = {
+        "before": before,
+        "after": payload.model_dump(mode="json", exclude_unset=True),
+        "opt_ins_dropped": dropped,
+    }
+    if reworked is not None:
+        changes["attendance_recomputed_for"] = reworked
     await audit.record(
         session,
         tenant_id=user.tenant_id,
@@ -594,17 +912,15 @@ async def update_holiday(
         entity_type="holiday",
         entity_id=holiday.id,
         actor=user,
-        changes={
-            "before": before,
-            "after": payload.model_dump(mode="json", exclude_unset=True),
-            "opt_ins_dropped": dropped,
-        },
+        changes=changes,
         summary=f"Edited holiday {holiday.name} on {holiday.holiday_date}{_on_calendar(project)}",
         request=request,
     )
     await session.commit()
     await session.refresh(holiday)
-    return await _view(session, user, holiday)
+    read = await _view(session, user, holiday)
+    read.attendance_recomputed_for = reworked
+    return read
 
 
 async def _drop_opt_ins_out_of_scope(
@@ -646,39 +962,39 @@ async def delete_holiday(
     session: AsyncSession, user: User, holiday_id: uuid.UUID, *, request: Request | None = None
 ) -> None:
     holiday = await _one(session, user, holiday_id)
-    _refuse_past(holiday.holiday_date, core.local_today())
-    opt_ins = await session.scalar(
-        tenant_scoped(
-            select(func.count(OptionalHolidaySelection.id)).where(
-                OptionalHolidaySelection.holiday_id == holiday.id
-            ),
-            OptionalHolidaySelection,
-            user,
-        )
-    )
+    await _require_open(session, user, holiday, doing="removed")
+    holiday_ref = holiday.id
+    was = _snapshot(holiday)
+    opted_in = await _opted_in(session, user, holiday.id)
+    covered = await _people_covered(session, user, [was], opted_in=opted_in)
+    # The opt-ins go with it (ON DELETE CASCADE).
+    await session.delete(holiday)
+    # Its people's day is a working day again, where it is already over.
+    reworked = await _rework_attendance(session, user, covered, [was.holiday_date], request=request)
+    changes: dict[str, object] = {
+        "name": was.name,
+        "holiday_date": was.holiday_date.isoformat(),
+        "state_code": was.state_code,
+        "location_id": str(was.location_id) if was.location_id else None,
+        "legal_entity_id": str(was.legal_entity_id) if was.legal_entity_id else None,
+        "project_id": str(was.project_id) if was.project_id else None,
+        "is_optional": was.is_optional,
+        "is_paid": was.is_paid,
+        "opt_ins_dropped": len(opted_in),
+    }
+    if reworked is not None:
+        changes["attendance_recomputed_for"] = reworked
     await audit.record(
         session,
         tenant_id=user.tenant_id,
         action=AuditAction.DELETE,
         entity_type="holiday",
-        entity_id=holiday.id,
+        entity_id=holiday_ref,
         actor=user,
-        changes={
-            "name": holiday.name,
-            "holiday_date": holiday.holiday_date.isoformat(),
-            "state_code": holiday.state_code,
-            "location_id": str(holiday.location_id) if holiday.location_id else None,
-            "legal_entity_id": str(holiday.legal_entity_id) if holiday.legal_entity_id else None,
-            "project_id": str(holiday.project_id) if holiday.project_id else None,
-            "is_optional": holiday.is_optional,
-            "is_paid": holiday.is_paid,
-            "opt_ins_dropped": opt_ins or 0,
-        },
-        summary=f"Removed holiday {holiday.name} on {holiday.holiday_date}",
+        changes=changes,
+        summary=f"Removed holiday {was.name} on {was.holiday_date}",
         request=request,
     )
-    # The opt-ins go with it (ON DELETE CASCADE).
-    await session.delete(holiday)
     await session.commit()
 
 
@@ -1199,6 +1515,7 @@ __all__ = [
     "copy_holidays",
     "create_holiday",
     "delete_holiday",
+    "holiday_locks",
     "list_calendars",
     "list_holidays",
     "optional_holidays",

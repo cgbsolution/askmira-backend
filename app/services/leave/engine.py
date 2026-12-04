@@ -660,6 +660,20 @@ class Approver:
     escalate_after_hours: int | None = None
 
 
+#: Set on the one, already-approved step of leave HR marked itself from the
+#: attendance calendar, rather than leave somebody requested and had approved.
+MARKED_BY_HR = "marked_by_hr"
+
+
+def is_marked_by_hr(chain: Sequence[Mapping[str, Any]] | None) -> bool:
+    """Whether this leave was marked by HR directly (`leave.service.mark`).
+
+    HR's mark is HR's own decision about the day, so it replaces a manual mark
+    or correction from before it; leave a manager approves does not.
+    """
+    return any(step.get(MARKED_BY_HR) for step in chain or ())
+
+
 def build_chain(approvers: Sequence[Approver]) -> list[dict[str, Any]]:
     """The chain snapshotted onto the request at submission.
 

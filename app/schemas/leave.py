@@ -180,6 +180,23 @@ class HolidayRead(BaseModel):
     applies_to_me: bool = False
     #: An optional holiday the caller has opted in to.
     selected: bool = False
+    #: Its day is locked for payroll, or its month's payroll is approved: it can
+    #: no longer be changed or removed. Worked out for HR only.
+    locked: bool = False
+    #: After an add, edit or removal on a day already over: how many people's
+    #: attendance for that day was worked out again.
+    attendance_recomputed_for: int | None = None
+
+
+class HolidayLockRead(BaseModel):
+    """A span a holiday can no longer be added to, moved into or removed from."""
+
+    start: date
+    end: date
+    #: The company whose payroll for the month is approved; null for an
+    #: attendance period locked for payroll, which holds every company.
+    legal_entity_id: uuid.UUID | None = None
+    reason: str
 
 
 class OptionalHolidaysRead(BaseModel):
