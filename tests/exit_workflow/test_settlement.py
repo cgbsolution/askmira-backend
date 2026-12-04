@@ -301,3 +301,28 @@ def test_the_recovery_is_the_stated_day_rate_times_the_days() -> None:
     )
     assert "1222.23 per day" in basis
     assert amount == D("20777.91")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# A net figure computed outside the product
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def test_an_agreed_net_is_one_earning_line_with_its_source() -> None:
+    """A full and final HR worked out elsewhere is carried as one line, not split by guess."""
+    result = compute_settlement(
+        SettlementInput(
+            agreed_net=D("182334"),
+            agreed_net_basis="Net bank transfer on HR's full and final sheet.",
+        )
+    )
+
+    assert [(line.line_type, line.code) for line in result.lines] == [("earning", "AGREED_NET")]
+    assert result.lines[0].basis == "Net bank transfer on HR's full and final sheet."
+    assert result.total_earnings == D("182334.00")
+    assert result.net_amount == D("182334.00")
+
+
+def test_an_agreed_net_cannot_be_negative() -> None:
+    with pytest.raises(SettlementError):
+        compute_settlement(SettlementInput(agreed_net=D(-1), agreed_net_basis="x"))

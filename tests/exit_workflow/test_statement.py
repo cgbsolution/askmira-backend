@@ -68,3 +68,12 @@ def test_the_statement_renders_and_escapes_values() -> None:
     assert "&lt;script&gt;" in html
     assert "<script>" not in html
     assert "Full and Final Settlement Statement" in html
+
+
+def test_an_agreed_net_has_its_own_row_on_the_statement() -> None:
+    values = _values(
+        "182334.00", lines=[("AGREED_NET", Decimal("182334"), "Net on HR's F&F sheet.")]
+    )
+    assert values["agreed_net_amount"] == "1,82,334.00"
+    assert values["agreed_net_basis"] == "Net on HR's F&F sheet."
+    assert "{{manual.agreed_net_amount}}" in statement.seed_template(uuid.uuid4()).body_html

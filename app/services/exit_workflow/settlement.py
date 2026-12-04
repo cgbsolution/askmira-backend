@@ -107,6 +107,12 @@ class SettlementInput:
     bonus_basis: str = ""
     pending_arrears: Decimal = ZERO
     arrears_basis: str = ""
+    # A net figure HR worked out outside this product (an earlier payroll
+    # system, a settlement computed by hand) whose split into salary,
+    # encashment and the rest was never recorded here. It is one line rather
+    # than a guess at that split, and its basis says where the figure came from.
+    agreed_net: Decimal = ZERO
+    agreed_net_basis: str = ""
 
     # ── Recoveries, all positive ────────────────────────────────────────────
     notice_shortfall: Decimal = ZERO
@@ -170,6 +176,7 @@ _EARNINGS = (
     ("REIMBURSEMENTS", "Pending reimbursements", "pending_reimbursements", "reimbursement_basis"),
     ("BONUS", "Statutory bonus (pro rata)", "pro_rata_bonus", "bonus_basis"),
     ("ARREARS", "Pending arrears", "pending_arrears", "arrears_basis"),
+    ("AGREED_NET", "Full and final amount as computed by HR", "agreed_net", "agreed_net_basis"),
 )
 
 _RECOVERIES = (

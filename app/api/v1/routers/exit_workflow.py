@@ -204,6 +204,8 @@ class SettlementCompute(BaseModel):
     bonus_basis: str = Field(default="", max_length=2000)
     pending_arrears: Decimal = _Amount
     arrears_basis: str = Field(default="", max_length=2000)
+    agreed_net: Decimal = _Amount
+    agreed_net_basis: str = Field(default="", max_length=2000)
 
     notice_shortfall: Decimal = _Amount
     notice_basis: str = Field(default="", max_length=2000)
