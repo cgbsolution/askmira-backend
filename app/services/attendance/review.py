@@ -456,6 +456,13 @@ async def team_today(
     zones = await attendance_service.employee_timezones(session, user, ids)
     resolver = await attendance_service.ShiftResolver.load(session, user, ids, today, today)
     holidays = await holidays_for_employees(session, user, ids, today, today)
+    no_punch = {
+        employee_id
+        for employee_id, spans in (
+            await attendance_service.punch_exemptions_for(session, user, ids, today, today)
+        ).items()
+        if any(span.covers(today) for span in spans)
+    }
 
     punches = (
         await session.scalars(
@@ -532,7 +539,7 @@ async def team_today(
         first_in = next((p.punched_at for p in own if p.direction is PunchDirection.IN), None)
         last = own[-1] if own else None
         late = 0
-        if shift is not None and first_in is not None:
+        if shift is not None and first_in is not None and employee.id not in no_punch:
             zone = zones.get(employee.id, UTC)
             scheduled = datetime.combine(today, shift.start_time, tzinfo=zone)
             minutes = int((first_in - scheduled).total_seconds() // 60)
@@ -553,6 +560,8 @@ async def team_today(
             state, detail = "holiday", holidays[employee.id][today]
         elif plan.is_off(today):
             state = "week_off"
+        elif employee.id in no_punch:
+            state = "no_punch_needed"
         else:
             state = "not_in"
 

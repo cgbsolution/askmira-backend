@@ -23,12 +23,14 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import tenant_scoped
 from app.models.attendance import (
+    AttendancePeriodLock,
     ProjectShift,
+    PunchExemption,
     Roster,
     RosterAssignment,
     RosterDay,
@@ -51,6 +53,10 @@ from app.schemas.attendance import (
     ProjectShiftRead,
     ProjectShiftSet,
     ProjectShiftStep,
+    PunchExemptionCreate,
+    PunchExemptionEnd,
+    PunchExemptionList,
+    PunchExemptionRead,
     RosterAssignmentCreate,
     RosterCreate,
     RosterUpdate,
@@ -927,6 +933,299 @@ async def end_assignment(
     await session.commit()
     await session.refresh(row)
     return _assignment_read(row, employee, target_name)
+
+
+# ── People who do not punch ─────────────────────────────────────────────────
+#
+# A director or an admin who never punches would otherwise be absent every
+# working day: emailed the absent report, asked to regularise, and docked pay.
+# Listing them here makes a working day present without a punch. Each change
+# recomputes the open days it touches straight away, in the same transaction
+# as its audit row, so yesterday's "absent" goes before tomorrow's email.
+# Locked days never move: a start or end inside a locked period is refused.
+
+
+def _exemption_read(row: PunchExemption, employee: Employee) -> PunchExemptionRead:
+    return PunchExemptionRead(
+        id=row.id,
+        employee_id=employee.id,
+        employee_code=employee.employee_code,
+        employee_name=employee.full_name,
+        designation=employee.designation,
+        effective_from=row.effective_from,
+        effective_to=row.effective_to,
+        reason=row.reason,
+    )
+
+
+async def _last_locked_day(session: AsyncSession, user: User) -> date | None:
+    return await session.scalar(
+        tenant_scoped(
+            select(func.max(AttendancePeriodLock.period_end)).where(
+                AttendancePeriodLock.unlocked_at.is_(None)
+            ),
+            AttendancePeriodLock,
+            user,
+        )
+    )
+
+
+async def list_punch_exemptions(session: AsyncSession, user: User) -> PunchExemptionList:
+    from app.services.attendance.service import local_today
+
+    today = await local_today(session, user)
+    last_locked = await _last_locked_day(session, user)
+    first_open = last_locked + timedelta(days=1) if last_locked else None
+    # The absent report covers last month while it is open, and this month.
+    last_month = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
+    suggested = max(first_open, last_month) if first_open else last_month
+
+    rows = (
+        await session.execute(
+            tenant_scoped(
+                select(PunchExemption, Employee)
+                .join(Employee, Employee.id == PunchExemption.employee_id)
+                .where(Employee.deleted_at.is_(None))
+                .order_by(Employee.first_name, PunchExemption.effective_from.desc()),
+                PunchExemption,
+                user,
+            )
+        )
+    ).all()
+    return PunchExemptionList(
+        today=today,
+        first_open_day=first_open,
+        suggested_from=suggested,
+        rows=[_exemption_read(row, employee) for row, employee in rows],
+    )
+
+
+async def _require_not_own(session: AsyncSession, user: User, employee: Employee) -> None:
+    """Nobody with a manager decides their own attendance rule (as for corrections)."""
+    from app.services.attendance.service import applies_directly
+
+    if not await applies_directly(session, user, employee.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "You have a manager, so another admin sets whether you punch: nobody "
+                "decides their own attendance."
+            ),
+        )
+
+
+async def _recompute_open(
+    session: AsyncSession,
+    user: User,
+    employee_id: uuid.UUID,
+    start: date,
+    end: date | None,
+    request: Request | None,
+) -> int:
+    """Recompute this person's days from `start` to `end` (or yesterday), if any are over."""
+    from app.services.attendance.service import local_today, recompute_range
+
+    yesterday = await local_today(session, user) - timedelta(days=1)
+    last = min(end, yesterday) if end is not None else yesterday
+    if last < start:
+        return 0
+    return await recompute_range(
+        session,
+        user,
+        employee_ids=[employee_id],
+        start=start,
+        end=last,
+        skip_locked=True,
+        request=request,
+        commit=False,
+    )
+
+
+async def add_punch_exemption(
+    session: AsyncSession,
+    user: User,
+    data: PunchExemptionCreate,
+    request: Request | None = None,
+) -> PunchExemptionRead:
+    from app.services.attendance.service import require_open_from
+
+    employee = await _employee(session, user, data.employee_id)
+    await _require_not_own(session, user, employee)
+    await require_open_from(session, user, data.effective_from)
+    overlapping = await session.scalar(
+        tenant_scoped(
+            select(PunchExemption).where(
+                PunchExemption.employee_id == employee.id,
+                or_(
+                    PunchExemption.effective_to.is_(None),
+                    PunchExemption.effective_to >= data.effective_from,
+                ),
+                *(
+                    [PunchExemption.effective_from <= data.effective_to]
+                    if data.effective_to is not None
+                    else []
+                ),
+            ),
+            PunchExemption,
+            user,
+        )
+    )
+    if overlapping is not None:
+        until = (
+            f"to {overlapping.effective_to:%d %b %Y}"
+            if overlapping.effective_to
+            else "with no end date"
+        )
+        raise _conflict(
+            f"{employee.full_name} is already listed from "
+            f"{overlapping.effective_from:%d %b %Y} {until}. End that one first, or "
+            "choose dates that do not overlap it."
+        )
+
+    row = PunchExemption(
+        tenant_id=user.tenant_id,
+        employee_id=employee.id,
+        effective_from=data.effective_from,
+        effective_to=data.effective_to,
+        reason=data.reason,
+        created_by_user_id=user.id,
+    )
+    session.add(row)
+    await session.flush()
+    days = await _recompute_open(
+        session, user, employee.id, data.effective_from, data.effective_to, request
+    )
+    await audit.record(
+        session,
+        tenant_id=user.tenant_id,
+        action=AuditAction.CREATE,
+        entity_type="punch_exemption",
+        entity_id=row.id,
+        actor=user,
+        changes={
+            "employee_id": str(employee.id),
+            "effective_from": data.effective_from.isoformat(),
+            "effective_to": data.effective_to.isoformat() if data.effective_to else None,
+            "reason": data.reason,
+            "days_recomputed": days,
+        },
+        summary=(
+            f"{employee.employee_code} no longer has to punch in and out, "
+            f"from {data.effective_from}"
+        ),
+        request=request,
+    )
+    await session.commit()
+    await session.refresh(row)
+    return _exemption_read(row, employee)
+
+
+async def _exemption(session: AsyncSession, user: User, exemption_id: uuid.UUID) -> PunchExemption:
+    row = await session.scalar(
+        tenant_scoped(
+            select(PunchExemption).where(PunchExemption.id == exemption_id), PunchExemption, user
+        )
+    )
+    if row is None:
+        raise _not_found("Entry")
+    return row
+
+
+async def end_punch_exemption(
+    session: AsyncSession,
+    user: User,
+    exemption_id: uuid.UUID,
+    data: PunchExemptionEnd,
+    request: Request | None = None,
+) -> PunchExemptionRead:
+    """From the day after `effective_to`, the person punches like anyone again."""
+    from app.services.attendance.service import require_open_from
+
+    row = await _exemption(session, user, exemption_id)
+    employee = await _employee(session, user, row.employee_id)
+    await _require_not_own(session, user, employee)
+    if data.effective_to < row.effective_from:
+        raise _unprocessable(
+            f"This started on {row.effective_from:%d %b %Y}; the last day cannot be before "
+            "that. To undo it altogether, delete it."
+        )
+    if row.effective_to is not None and data.effective_to >= row.effective_to:
+        raise _unprocessable(
+            f"It already ends on {row.effective_to:%d %b %Y}. Choose an earlier last day."
+        )
+    back_from = data.effective_to + timedelta(days=1)
+    await require_open_from(session, user, back_from)
+    previous = row.effective_to
+    row.effective_to = data.effective_to
+    await session.flush()
+    days = await _recompute_open(session, user, employee.id, back_from, previous, request)
+    await audit.record(
+        session,
+        tenant_id=user.tenant_id,
+        action=AuditAction.UPDATE,
+        entity_type="punch_exemption",
+        entity_id=row.id,
+        actor=user,
+        changes={
+            "effective_to": {
+                "before": previous.isoformat() if previous else None,
+                "after": data.effective_to.isoformat(),
+            },
+            "days_recomputed": days,
+        },
+        summary=f"{employee.employee_code} punches in and out again from {back_from}",
+        request=request,
+    )
+    await session.commit()
+    await session.refresh(row)
+    return _exemption_read(row, employee)
+
+
+async def delete_punch_exemption(
+    session: AsyncSession,
+    user: User,
+    exemption_id: uuid.UUID,
+    request: Request | None = None,
+) -> None:
+    """Undo an entry made by mistake: its days are judged from punches again.
+
+    Only while none of its days is locked; once a month it covers is paid,
+    end it instead.
+    """
+    from app.services.attendance.service import require_open_from
+
+    row = await _exemption(session, user, exemption_id)
+    employee = await _employee(session, user, row.employee_id)
+    await _require_not_own(session, user, employee)
+    try:
+        await require_open_from(session, user, row.effective_from)
+    except HTTPException as locked:
+        raise _conflict(
+            f"{locked.detail} Some of its days are locked (paid), so it cannot be deleted; "
+            "end it instead."
+        ) from locked
+    start, end = row.effective_from, row.effective_to
+    snapshot = {
+        "employee_id": str(employee.id),
+        "effective_from": start.isoformat(),
+        "effective_to": end.isoformat() if end else None,
+        "reason": row.reason,
+    }
+    await session.delete(row)
+    await session.flush()
+    days = await _recompute_open(session, user, employee.id, start, end, request)
+    await audit.record(
+        session,
+        tenant_id=user.tenant_id,
+        action=AuditAction.DELETE,
+        entity_type="punch_exemption",
+        entity_id=exemption_id,
+        actor=user,
+        changes={**snapshot, "days_recomputed": days},
+        summary=f"Deleted {employee.employee_code}'s no-punch entry from {start}",
+        request=request,
+    )
+    await session.commit()
 
 
 # ── Work locations ──────────────────────────────────────────────────────────

@@ -86,6 +86,7 @@ BY_EMPLOYEE: dict[str, str] = {
     "onboarding_plans": "employee_id",
     "payslips": "employee_id",
     "probation_reviews": "employee_id",
+    "punch_exemptions": "employee_id",
 }
 #: table -> column naming the moved login.
 BY_USER: dict[str, str] = {

@@ -567,6 +567,7 @@ TABLES: dict[str, TableClassification] = {
     "attendance_regularisations": _p(EMP, "attendance"),
     "shift_assignments": _p(EMP, "attendance"),
     "roster_assignments": _p(EMP, "attendance"),
+    "punch_exemptions": _p(EMP, "attendance"),
     "shift_swap_requests": _p(EMP, "attendance"),
     "statutory_notices": _none("A change in labour or tax law, published for every workspace."),
     "statutory_notice_alerts": _none("That a workspace was told about a statutory change."),

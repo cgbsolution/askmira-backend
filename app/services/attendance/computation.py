@@ -30,6 +30,7 @@ a week off is a holiday, and approved leave beats a stray punch:
     2. Weekly off from shift or roster               → WEEK_OFF
     3. Approved leave for that date                  → ON_LEAVE
        (an approved Holiday or Week off request      → HOLIDAY / WEEK_OFF)
+       Somebody who does not punch                   → PRESENT
     4. Pair punches, compute worked minutes
     5. Apply thresholds                              → PRESENT / HALF_DAY / ABSENT
     6. Apply grace periods before marking late/early
@@ -106,6 +107,9 @@ class DayInputs:
     # A week off or holiday inside unpaid leave under the sandwich rule: the
     # leave charged it, so it is loss of pay rather than a paid off day.
     sandwiched_unpaid_leave: bool = False
+    #: The person does not punch (`PunchExemption`): a working day is present
+    #: whatever the punches show, so it is never absent or a missed punch.
+    punch_not_required: bool = False
     # Shift times are wall-clock times where the person works.
     timezone: tzinfo = UTC
 
@@ -328,6 +332,13 @@ def compute_day(inputs: DayInputs) -> ComputedDay:
             note="Approved leave" if inputs.leave_is_paid else "Approved leave without pay",
         )
 
+    # ── Somebody who does not punch ─────────────────────────────────────────
+    # Their attendance is not tracked by punches: a working day is present, so
+    # nobody asks them to regularise it and payroll pays it. A punch they make
+    # anyway is shown, never judged: not late, not short, not overtime.
+    if inputs.punch_not_required:
+        return _not_tracked(inputs)
+
     # ── No shift assigned: cannot judge the day ─────────────────────────────
     if shift is None:
         return ComputedDay(
@@ -440,6 +451,20 @@ def _rest_day(
         status=rest_status,
         payable_fraction=Decimal(1) if paid else Decimal(0),
         note=note,
+    )
+
+
+def _not_tracked(inputs: DayInputs) -> ComputedDay:
+    """A working day for somebody who does not punch: present and paid."""
+    stretches, first_in, last_out, _unpaired = _stretches(inputs.punches)
+    return ComputedDay(
+        attendance_date=inputs.attendance_date,
+        status=AttendanceStatus.PRESENT,
+        payable_fraction=Decimal(1),
+        worked_minutes=_minutes(stretches),
+        first_in=first_in,
+        last_out=last_out,
+        note="Punch not required",
     )
 
 

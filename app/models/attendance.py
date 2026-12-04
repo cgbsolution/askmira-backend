@@ -346,6 +346,43 @@ class RosterAssignment(Base, UUIDMixin, TenantMixin, TimestampMixin):
     roster: Mapped[Roster] = relationship(lazy="selectin")
 
 
+class PunchExemption(Base, UUIDMixin, TenantMixin, TimestampMixin):
+    """Someone who does not punch in and out, effective-dated.
+
+    A director or an admin whose attendance is not tracked. On a working day
+    with no punch they are present, not absent, so they are never asked to
+    regularise it, never emailed the absent report and never lose pay for it.
+    Holidays, week offs, leave and HR's own corrections apply as for anyone.
+
+    Dated like a shift assignment, so a day keeps the rule it had: ending one
+    leaves the days before its end present, and a locked month never moves.
+    """
+
+    __tablename__ = "punch_exemptions"
+
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("employees.id", ondelete="CASCADE", name="fk_punch_exemptions_employee_id"),
+        nullable=False,
+        index=True,
+    )
+    effective_from: Mapped[date] = mapped_column(Date, nullable=False)
+    #: The last day it applies. Null: until ended.
+    effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    #: Why, in HR's words ("Director", "Works from client site").
+    reason: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL", name="fk_punch_exemptions_created_by"),
+        nullable=True,
+    )
+
+    def covers(self, day: date) -> bool:
+        if day < self.effective_from:
+            return False
+        return self.effective_to is None or day <= self.effective_to
+
+
 # ── Geofencing ──────────────────────────────────────────────────────────────
 
 

@@ -34,6 +34,7 @@ from app.models.attendance import (
     AttendanceStatus,
     ProjectShift,
     PunchDirection,
+    PunchExemption,
     PunchSource,
     RegularisationKind,
     RegularisationStatus,
@@ -311,6 +312,33 @@ class ShiftResolver:
         if self.default_shift is not None:
             return ShiftPlan(shift=self.default_shift, from_default=True)
         return ShiftPlan(shift=None)
+
+
+async def punch_exemptions_for(
+    session: AsyncSession, user: User, employee_ids: list[uuid.UUID], start: date, end: date
+) -> dict[uuid.UUID, list[PunchExemption]]:
+    """Each person's no-punch spans that touch `start`..`end`."""
+    if not employee_ids:
+        return {}
+    found: dict[uuid.UUID, list[PunchExemption]] = {}
+    for row in (
+        await session.scalars(
+            tenant_scoped(
+                select(PunchExemption).where(
+                    PunchExemption.employee_id.in_(employee_ids),
+                    PunchExemption.effective_from <= end,
+                    or_(
+                        PunchExemption.effective_to.is_(None),
+                        PunchExemption.effective_to >= start,
+                    ),
+                ),
+                PunchExemption,
+                user,
+            )
+        )
+    ).all():
+        found.setdefault(row.employee_id, []).append(row)
+    return found
 
 
 async def _project_shifts_for(
@@ -610,6 +638,7 @@ async def recompute_range(
     holidays = await holiday_records_for_employees(session, user, ids, start, end)
     zones = await employee_timezones(session, user, ids)
     resolver = await ShiftResolver.load(session, user, ids, start, end)
+    no_punch = await punch_exemptions_for(session, user, ids, start, end)
     now = datetime.now(UTC)
     written = 0
 
@@ -725,6 +754,9 @@ async def recompute_range(
                     ),
                     roster_week_off=plan.roster_week_off,
                     sandwiched_unpaid_leave=day in sandwiched,
+                    punch_not_required=any(
+                        span.covers(day) for span in no_punch.get(employee_id, ())
+                    ),
                     timezone=zone,
                 )
             )

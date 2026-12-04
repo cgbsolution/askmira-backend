@@ -412,6 +412,7 @@ class TeamMemberToday(BaseModel):
     employee_name: str
     designation: str | None = None
     #: in | out | not_in | on_leave | holiday | week_off | on_duty | work_from_home
+    #: | no_punch_needed (listed as not punching, and has not punched today)
     state: str
     first_in: datetime | None = None
     last_punch_at: datetime | None = None
@@ -929,6 +930,63 @@ class AssignmentRead(BaseModel):
     cycle_start_date: date | None = None
     effective_from: date
     effective_to: date | None
+
+
+# ── People who do not punch ─────────────────────────────────────────────────
+
+
+class PunchExemptionCreate(BaseModel):
+    """From a date, this person's working days are present without a punch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    employee_id: uuid.UUID
+    effective_from: date
+    #: The last day it applies. None: until ended.
+    effective_to: date | None = None
+    reason: str | None = Field(default=None, max_length=160)
+
+    @field_validator("reason")
+    @classmethod
+    def _tidy(cls, value: str | None) -> str | None:
+        cleaned = " ".join((value or "").split())
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _ordered(self) -> PunchExemptionCreate:
+        if self.effective_to is not None and self.effective_to < self.effective_from:
+            raise ValueError("The last day cannot be before the first day.")
+        return self
+
+
+class PunchExemptionEnd(BaseModel):
+    """The last day the person is not asked to punch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    effective_to: date
+
+
+class PunchExemptionRead(BaseModel):
+    id: uuid.UUID
+    employee_id: uuid.UUID
+    employee_code: str
+    employee_name: str
+    designation: str | None = None
+    effective_from: date
+    effective_to: date | None
+    reason: str | None = None
+
+
+class PunchExemptionList(BaseModel):
+    today: date
+    #: The earliest day a new one may start or an old one end after: the day
+    #: after the last locked period. None: nothing is locked.
+    first_open_day: date | None
+    #: Where the add form starts: early enough to clear the days the absent
+    #: report covers (last month while it is open, and this month).
+    suggested_from: date
+    rows: list[PunchExemptionRead]
 
 
 # ── Work locations ──────────────────────────────────────────────────────────

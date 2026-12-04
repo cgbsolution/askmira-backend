@@ -58,6 +58,10 @@ from app.schemas.attendance import (
     ProjectShiftRead,
     ProjectShiftSet,
     PunchCreate,
+    PunchExemptionCreate,
+    PunchExemptionEnd,
+    PunchExemptionList,
+    PunchExemptionRead,
     PunchImportRequest,
     PunchImportResult,
     PunchRead,
@@ -955,6 +959,59 @@ async def end_assignment(
         effective_to=payload.effective_to,
         request=request,
     )
+
+
+# ── People who do not punch ─────────────────────────────────────────────────
+
+
+@router.get(
+    "/exemptions",
+    response_model=PunchExemptionList,
+    dependencies=[Depends(require_roles(*HR_ROLES))],
+)
+async def list_punch_exemptions(user: CurrentUser, session: DbSession) -> PunchExemptionList:
+    """Who is counted present without punching, and from when."""
+    return await setup.list_punch_exemptions(session, user)
+
+
+@router.post(
+    "/exemptions",
+    response_model=PunchExemptionRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_roles(*ADMIN_ROLES))],
+)
+async def add_punch_exemption(
+    payload: PunchExemptionCreate, user: CurrentUser, session: DbSession, request: Request
+) -> PunchExemptionRead:
+    """Admins only: it decides pay. Their open days are recomputed at once."""
+    return await setup.add_punch_exemption(session, user, payload, request)
+
+
+@router.post(
+    "/exemptions/{exemption_id}/end",
+    response_model=PunchExemptionRead,
+    dependencies=[Depends(require_roles(*ADMIN_ROLES))],
+)
+async def end_punch_exemption(
+    exemption_id: uuid.UUID,
+    payload: PunchExemptionEnd,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> PunchExemptionRead:
+    return await setup.end_punch_exemption(session, user, exemption_id, payload, request)
+
+
+@router.delete(
+    "/exemptions/{exemption_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+    dependencies=[Depends(require_roles(*ADMIN_ROLES))],
+)
+async def delete_punch_exemption(
+    exemption_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
+) -> None:
+    await setup.delete_punch_exemption(session, user, exemption_id, request)
 
 
 # ── Work locations ──────────────────────────────────────────────────────────

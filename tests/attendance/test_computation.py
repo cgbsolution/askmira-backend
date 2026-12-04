@@ -560,3 +560,91 @@ def test_computation_is_deterministic() -> None:
     first = compute_day(payload)
     second = compute_day(payload)
     assert first == second, "identical inputs must produce an identical result"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# People who do not punch (PunchExemption)
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def test_a_working_day_with_no_punch_is_present_for_someone_who_does_not_punch() -> None:
+    result = compute_day(inputs(punches=[], punch_not_required=True))
+    assert result.status is AttendanceStatus.PRESENT
+    assert result.payable_fraction == Decimal(1)
+    assert result.lop_fraction == Decimal(0)
+    assert result.note == "Punch not required"
+    # Without the flag the same day is an absence.
+    assert compute_day(inputs(punches=[])).status is AttendanceStatus.ABSENT
+
+
+def test_a_punch_from_someone_who_does_not_punch_is_shown_but_never_judged() -> None:
+    late_and_short = compute_day(
+        inputs(
+            shift=shift(grace_in=10),
+            punches=[
+                punch(DAY, "11:40", PunchDirection.IN),
+                punch(DAY, "13:00", PunchDirection.OUT),
+            ],
+            punch_not_required=True,
+        )
+    )
+    assert late_and_short.status is AttendanceStatus.PRESENT
+    assert late_and_short.worked_minutes == 80
+    assert late_and_short.first_in is not None and late_and_short.last_out is not None
+    assert late_and_short.late_by_minutes == 0
+    assert late_and_short.early_by_minutes == 0
+    assert late_and_short.overtime_minutes == 0
+
+    # A punch-in never closed is not a missed punch to regularise.
+    unpaired = compute_day(
+        inputs(punches=[punch(DAY, "10:00", PunchDirection.IN)], punch_not_required=True)
+    )
+    assert unpaired.status is AttendanceStatus.PRESENT
+    assert unpaired.payable_fraction == Decimal(1)
+
+    # A long day earns no overtime (and so no comp-off).
+    long_day = compute_day(
+        inputs(
+            punches=[
+                punch(DAY, "08:00", PunchDirection.IN),
+                punch(DAY, "22:00", PunchDirection.OUT),
+            ],
+            punch_not_required=True,
+        )
+    )
+    assert long_day.overtime_minutes == 0
+
+
+def test_holidays_week_offs_leave_and_hr_marking_still_apply_to_someone_who_does_not_punch() -> (
+    None
+):
+    holiday = compute_day(inputs(is_holiday=True, holiday_name="Diwali", punch_not_required=True))
+    assert holiday.status is AttendanceStatus.HOLIDAY
+
+    saturday = compute_day(inputs(attendance_date=DAY + timedelta(days=5), punch_not_required=True))
+    assert saturday.status is AttendanceStatus.WEEK_OFF
+
+    paid_leave = compute_day(inputs(on_approved_leave=True, punch_not_required=True))
+    assert paid_leave.status is AttendanceStatus.ON_LEAVE
+
+    unpaid_leave = compute_day(
+        inputs(on_approved_leave=True, leave_is_paid=False, punch_not_required=True)
+    )
+    assert unpaid_leave.status is AttendanceStatus.LOP
+    assert unpaid_leave.payable_fraction == Decimal(0)
+
+    # HR marking the day absent is a decision, and it wins.
+    marked = compute_day(
+        inputs(
+            regularised_status=AttendanceStatus.ABSENT,
+            regularised_directly=True,
+            punch_not_required=True,
+        )
+    )
+    assert marked.status is AttendanceStatus.ABSENT
+    assert marked.payable_fraction == Decimal(0)
+
+
+def test_someone_who_does_not_punch_and_has_no_shift_is_present_not_flagged() -> None:
+    result = compute_day(inputs(shift=None, punches=[], punch_not_required=True))
+    assert result.status is AttendanceStatus.PRESENT
