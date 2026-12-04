@@ -43,8 +43,8 @@ from app.schemas.payroll import (
     SalaryTemplateInput,
 )
 from app.services.lifecycle import service as lifecycle_service
-from app.services.payroll import standard_setup
 from app.services.payroll import service as salary_service
+from app.services.payroll import standard_setup
 from app.services.payroll import templates as template_service
 from app.services.payroll.engine import PayrollInput, compute_payroll
 from app.services.performance import service as performance
