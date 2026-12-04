@@ -999,6 +999,8 @@ async def _revise_salary(
         # savepoint this is running inside, and the all-or-nothing guarantee
         # would quietly stop holding.
         commit=False,
+        # The sales incentive stays; payroll pays only the fixed salary.
+        keep_incentive=True,
     )
     return salary, previous_ctc
 

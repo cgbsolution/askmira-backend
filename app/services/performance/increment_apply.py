@@ -218,6 +218,8 @@ async def apply_approved_increments(
             ),
             request=request,
             commit=False,
+            # The sales incentive stays; payroll pays only the fixed salary.
+            keep_incentive=True,
         )
         percentage = (
             ((new_ctc - previous_ctc) / previous_ctc * Decimal(100)).quantize(Decimal("0.01"))

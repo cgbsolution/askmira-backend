@@ -247,6 +247,10 @@ class PayslipSalaryRead(BaseModel):
     id: uuid.UUID
     structure_name: str | None
     ctc_annual: Money
+    #: The CTC less the sales incentive: what payroll pays from, a year.
+    fixed_ctc_annual: Money
+    #: In the CTC, paid when earned through Adjustments, never by the payroll run.
+    sales_incentive_annual: Money | None = None
     effective_from: date
 
 

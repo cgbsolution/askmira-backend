@@ -11,7 +11,9 @@ Every row adds up exactly as the payslip does:
     total paid   = net pay + other earnings                   (the payslip's net pay:
                                                                what the bank file pays)
     deductions   = statutory columns + structure deductions + other deductions
-    monthly CTC  = the salary revision's annual CTC / 12
+    monthly CTC  = the salary revision's fixed CTC / 12  (its CTC less any sales
+                   incentive: payroll pays the fixed salary, the incentive is
+                   paid when earned through Adjustments)
     earned CTC   = monthly CTC x paid days / working days
 
 "Other earnings" and "Other deductions" are what other modules put on the
@@ -45,7 +47,12 @@ from app.models.audit import AuditAction
 from app.models.disbursement import DisbursementBatch, EmployeeBankAccount
 from app.models.employee import Employee
 from app.models.org import Department, LegalEntity, Location
-from app.models.payroll import EmployeeSalary, Payslip
+from app.models.payroll import (
+    PAID_WHEN_EARNED_CODES,
+    EmployeeSalary,
+    EmployeeSalaryComponent,
+    Payslip,
+)
 from app.models.user import User
 from app.services import audit
 from app.services.payroll.payslips import (
@@ -187,10 +194,15 @@ async def _salary_accounts(
     return accounts
 
 
-async def _annual_ctc(
+async def _annual_fixed_ctc(
     session: AsyncSession, user: User, payslips: list[Payslip]
 ) -> dict[uuid.UUID, Decimal]:
-    """The annual CTC of the salary revision each payslip was computed on."""
+    """The fixed CTC a year of the salary revision each payslip was computed on.
+
+    The revision's CTC less its sales incentive: the incentive is in the CTC but
+    payroll never pays it, so a register that counted it would show a month's
+    CTC the payslip can never reach.
+    """
     ids = {p.employee_salary_id for p in payslips if p.employee_salary_id is not None}
     if not ids:
         return {}
@@ -201,7 +213,23 @@ async def _annual_ctc(
             user,
         )
     )
-    return {row_id: _dec(ctc) for row_id, ctc in rows.all()}
+    fixed = {row_id: _dec(ctc) for row_id, ctc in rows.all()}
+    incentives = await session.execute(
+        tenant_scoped(
+            select(
+                EmployeeSalaryComponent.employee_salary_id, EmployeeSalaryComponent.annual_amount
+            ).where(
+                EmployeeSalaryComponent.employee_salary_id.in_(ids),
+                EmployeeSalaryComponent.component_code.in_(PAID_WHEN_EARNED_CODES),
+            ),
+            EmployeeSalaryComponent,
+            user,
+        )
+    )
+    for salary_id, annual in incentives.all():
+        if salary_id in fixed:
+            fixed[salary_id] -= _dec(annual)
+    return fixed
 
 
 async def _held_payslips(session: AsyncSession, user: User, run_id: uuid.UUID) -> set[str]:
@@ -325,7 +353,7 @@ async def register_xlsx(
 
     payslips = [payslip for payslip, _ in rows]
     accounts = await _salary_accounts(session, user, employees)
-    annual_ctc = await _annual_ctc(session, user, payslips)
+    annual_ctc = await _annual_fixed_ctc(session, user, payslips)
     held = await _held_payslips(session, user, run.id)
 
     earnings = _ordered_lines(payslips, "earning", frozenset())

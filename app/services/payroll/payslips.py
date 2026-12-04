@@ -31,6 +31,7 @@ from app.models.disbursement import EmployeeBankAccount
 from app.models.employee import Employee
 from app.models.org import Department, LegalEntity
 from app.models.payroll import (
+    PAID_WHEN_EARNED_CODES,
     EmployeeSalary,
     EmployeeSalaryComponent,
     PayrollRuleSet,
@@ -575,10 +576,20 @@ async def _payslip_read(
             )
         )
         if salary is not None:
+            incentive = sum(
+                (
+                    _dec(c.annual_amount)
+                    for c in salary.components
+                    if c.component_code in PAID_WHEN_EARNED_CODES
+                ),
+                start=Decimal(0),
+            )
             salary_read = PayslipSalaryRead(
                 id=salary.id,
                 structure_name=salary.structure.name if salary.structure else None,
                 ctc_annual=_dec(salary.ctc_annual),
+                fixed_ctc_annual=_dec(salary.ctc_annual) - incentive,
+                sales_incentive_annual=incentive or None,
                 effective_from=salary.effective_from,
             )
 

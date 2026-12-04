@@ -41,6 +41,7 @@ from app.schemas.payroll import (
     EmployeeSalaryComponentRead,
     EmployeeSalaryCreate,
     SalaryAmountsInput,
+    SalaryComponentAmountInput,
     SalaryComponentCreate,
     SalaryGroupTotalRead,
     SalaryListFilters,
@@ -390,9 +391,32 @@ async def resolve_manual(
 
     A wage type outside the structure is looked up among the tenant's own
     components; one that does not exist or is switched off is refused.
+
+    Payroll pays the fixed salary only. A sales incentive (`PAID_WHEN_EARNED_CODES`)
+    is in the CTC but paid when earned, so the structure splits the CTC less the
+    incentive, exactly as the Salary master's Calculate does, and the incentive is
+    added as its own line. Split on the whole CTC, every "% of CTC" line and the
+    balancing allowance would pay the incentive month by month.
     """
     in_structure = {link.component.code for link in structure.components}
-    extra_codes = set(manual) - in_structure
+    incentive = {
+        code: amount for code, amount in manual.items() if code in PAID_WHEN_EARNED_CODES and amount
+    }
+    split_ctc = ctc_annual
+    if incentive:
+        split_ctc = ctc_annual - sum(incentive.values(), start=Decimal(0))
+        if split_ctc <= 0:
+            raise _unprocessable(
+                "SALES INCENTIVE is the whole CTC TOTAL or more. CTC TOTAL is the fixed "
+                "salary plus the sales incentive: raise CTC TOTAL or lower the incentive."
+            )
+        # The structure's own line for it, if it has one, splits as nothing.
+        manual = {
+            code: (Decimal(0) if code in incentive else amount)
+            for code, amount in manual.items()
+            if code not in incentive or code in in_structure
+        }
+    extra_codes = (set(manual) | set(incentive)) - in_structure
     extras: list[SalaryComponent] = []
     if extra_codes:
         found = {
@@ -414,15 +438,20 @@ async def resolve_manual(
         if inactive:
             raise _unprocessable(f"{', '.join(inactive)} is switched off in payroll setup")
         extras = [found[code] for code in sorted(extra_codes)]
+    definitions = {link.component.code: link.component for link in structure.components}
+    definitions.update({component.code: component for component in extras})
+    split_extras = [component for component in extras if component.code not in incentive]
     try:
         if structure.template is not None:
             # A template (Payroll → Salary structures): split by its rules, with
             # the employer contributions it keeps inside the CTC left to payroll.
-            breakdown = template_breakdown(structure, ctc_annual, manual=manual, extras=extras)
+            breakdown = template_breakdown(structure, split_ctc, manual=manual, extras=split_extras)
         else:
-            breakdown = resolve_ctc(structure, ctc_annual, manual=manual, extras=extras)
+            breakdown = resolve_ctc(structure, split_ctc, manual=manual, extras=split_extras)
     except SalaryStructureError as exc:
         raise _bad_request(exc) from exc
+    if incentive:
+        breakdown = _with_incentive(breakdown, ctc_annual, incentive, definitions)
     present = {component.code for component in breakdown.components}
     return ResolvedSalary(
         ctc_annual=ctc_annual,
@@ -430,6 +459,80 @@ async def resolve_manual(
         remarks={code: note for code, note in remarks.items() if code in present},
         bases={code: basis for code, basis in (bases or {}).items() if code in manual},
     )
+
+
+def _with_incentive(
+    breakdown: SalaryBreakdown,
+    ctc_annual: Decimal,
+    incentive: dict[str, Decimal],
+    definitions: dict[str, SalaryComponent],
+) -> SalaryBreakdown:
+    """The fixed salary's split, with the sales incentive back in as its own line.
+
+    The CTC is the whole of it again: fixed salary plus the incentive.
+    """
+    components = [c for c in breakdown.components if c.code not in incentive]
+    for code, annual in incentive.items():
+        component = definitions[code]
+        components.append(
+            ResolvedComponent(
+                code=code,
+                name=component.name,
+                component_type=ComponentType(component.component_type),
+                annual_amount=_money(annual),
+                monthly_amount=_money(annual / 12),
+                taxable=component.taxable,
+                part_of_ctc=component.part_of_ctc,
+                pro_rate_on_lop=component.pro_rate_on_lop,
+                counts_toward_pf=component.counts_toward_pf,
+                counts_toward_esi=component.counts_toward_esi,
+                display_order=component.display_order,
+                is_manual=True,
+            )
+        )
+    components.sort(key=lambda c: (c.display_order, c.code))
+    return SalaryBreakdown(ctc_annual=ctc_annual, components=components)
+
+
+async def current_incentive(
+    session: AsyncSession, user: User, employee_id: uuid.UUID, on: date
+) -> dict[str, Decimal]:
+    """The sales incentive, a year, on the salary in force for somebody on a day.
+
+    A revision made from a CTC alone (an increment, a promotion) keeps it: the
+    new CTC is fixed salary plus the same incentive, and only the fixed salary
+    is split into monthly pay. Dropping it would make payroll pay the whole CTC.
+    """
+    salary = await session.scalar(
+        tenant_scoped(
+            select(EmployeeSalary)
+            .where(
+                EmployeeSalary.employee_id == employee_id,
+                EmployeeSalary.effective_from <= on,
+            )
+            .order_by(EmployeeSalary.effective_from.desc())
+            .limit(1),
+            EmployeeSalary,
+            user,
+        )
+    )
+    if salary is None:
+        return {}
+    rows = await session.scalars(
+        tenant_scoped(
+            select(EmployeeSalaryComponent).where(
+                EmployeeSalaryComponent.employee_salary_id == salary.id,
+                EmployeeSalaryComponent.component_code.in_(PAID_WHEN_EARNED_CODES),
+            ),
+            EmployeeSalaryComponent,
+            user,
+        )
+    )
+    return {
+        row.component_code: Decimal(str(row.annual_amount))
+        for row in rows.all()
+        if row.annual_amount
+    }
 
 
 #: How a figure in another Pay Basis becomes a month's and a year's: 52 weeks a
@@ -727,6 +830,7 @@ async def assign_salary(
     request: Request | None = None,
     commit: bool = True,
     strict: bool = True,
+    keep_incentive: bool = False,
 ) -> EmployeeSalary:
     """Assign or revise an employee's salary, effective-dated.
 
@@ -737,6 +841,10 @@ async def assign_salary(
     `strict=False` only for a record of what somebody who has left was paid,
     kept as the old system had it (the Salary master bulk upload): the rules
     that guard future pay are then not applied.
+
+    `keep_incentive` for a revision made from a new CTC alone (an increment, a
+    promotion): the sales incentive of the salary it replaces stays in the CTC,
+    and only the rest is split into monthly pay.
     """
     employee = await session.scalar(
         tenant_scoped(select(Employee).where(Employee.id == employee_id), Employee, user)
@@ -754,6 +862,29 @@ async def assign_salary(
                 f"'{structure.name}' only starts on {structure.effective_from}"
             ),
         )
+
+    if (
+        keep_incentive
+        and payload.entry == "structure"
+        and not any(item.component_code in PAID_WHEN_EARNED_CODES for item in payload.components)
+    ):
+        # A new CTC with nothing said about the incentive (an increment, a
+        # promotion): the incentive stays, and only the fixed salary is split.
+        kept = await current_incentive(session, user, employee_id, payload.effective_from)
+        if kept:
+            payload = payload.model_copy(
+                update={
+                    "components": [
+                        *payload.components,
+                        *(
+                            SalaryComponentAmountInput(
+                                component_code=code, amount=annual, basis="annual"
+                            )
+                            for code, annual in sorted(kept.items())
+                        ),
+                    ]
+                }
+            )
 
     resolved = await resolve_amounts(session, user, structure, payload, strict=strict)
 

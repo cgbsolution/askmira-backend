@@ -53,7 +53,7 @@ from app.models.payroll import (
 )
 from app.models.tenant import Tenant
 from app.models.user import User, UserRole
-from app.schemas.payroll import EmployeeSalaryCreate
+from app.schemas.payroll import EmployeeSalaryCreate, SalaryComponentAmountInput
 from app.schemas.payroll_run import RuleSetCreate
 from app.services.payroll import payslips as payslip_service
 from app.services.payroll import register_xlsx as register_xlsx_service
@@ -1245,6 +1245,74 @@ async def test_the_register_shows_bank_aadhaar_and_status_as_hr_keeps_them(
     )
     assert rows[intern.employee_code][col["Status"]] == "Active (Intern)"
     assert rows[banked.employee_code][col["Status"]] == "Active"
+
+
+async def test_the_register_and_payslip_count_the_fixed_ctc_not_the_sales_incentive(
+    session: AsyncSession, org
+) -> None:
+    """Payroll pays the fixed salary: a CTC of 12,00,000 with a 2,40,000 sales
+    incentive is 80,000 a month, and the register and the payslip say so."""
+    session.add(
+        SalaryComponent(
+            tenant_id=org["tenant"].id,
+            code="SALES_INCENTIVE",
+            name="SALES INCENTIVE",
+            component_type=ComponentType.EARNING,
+            calculation_type=CalculationType.FIXED,
+            value=Decimal(0),
+            pro_rate_on_lop=False,
+            display_order=130,
+        )
+    )
+    await session.commit()
+    await salary_service.assign_salary(
+        session,
+        org["maker"],
+        org["ravi_emp"].id,
+        EmployeeSalaryCreate(
+            structure_id=org["structure"].id,
+            ctc_annual=Decimal("1200000"),
+            effective_from=date(2026, 5, 1),
+            components=[
+                SalaryComponentAmountInput(
+                    component_code="SALES_INCENTIVE", amount=Decimal("240000"), basis="annual"
+                )
+            ],
+        ),
+    )
+    await _approved_rules(session, org)
+    session.add(_lock(org["tenant"], org["maker"], 2026, 5))
+    await session.commit()
+    run = await _open_run(session, org, 5)
+    await run_service.compute_run(session, org["maker"], run.id)
+
+    _, content = await register_xlsx_service.register_xlsx(session, org["maker"], run.id)
+    sheet = load_workbook(io.BytesIO(content))["Salary register"]
+    headers = [cell.value for cell in sheet[7]]
+    col = {heading: index for index, heading in enumerate(headers)}
+    rows = {
+        row[col["Employee code"]]: row
+        for row in sheet.iter_rows(min_row=8, values_only=True)
+        if row[col["Employee code"]] in ("RAVI", "MEERA")
+    }
+    ravi, meera = rows["RAVI"], rows["MEERA"]
+    assert "Sales incentive" not in headers and "SALES INCENTIVE" not in headers
+    assert _money_cell(ravi[col["Monthly CTC"]]) == Decimal("80000.00")  # 9,60,000 / 12
+    assert _money_cell(ravi[col["Earned CTC"]]) == Decimal("80000.00")
+    assert _money_cell(ravi[col["Basic"]]) == Decimal("32000.00")  # 40% of the fixed salary
+    assert _money_cell(ravi[col["Gross earnings"]]) == Decimal("80000.00")
+    assert _money_cell(meera[col["Monthly CTC"]]) == Decimal("100000.00"), "no incentive"
+
+    payslip = await session.scalar(
+        select(Payslip).where(Payslip.run_id == run.id, Payslip.employee_id == org["ravi_emp"].id)
+    )
+    assert payslip is not None
+    assert "SALES_INCENTIVE" not in {line["code"] for line in payslip.line_items}
+    read = await payslip_service.hr_payslip(session, org["maker"], run.id, payslip.id)
+    assert read.salary is not None
+    assert read.salary.ctc_annual == Decimal("1200000.00")
+    assert read.salary.fixed_ctc_annual == Decimal("960000.00")
+    assert read.salary.sales_incentive_annual == Decimal("240000.00")
 
 
 async def test_the_register_waits_for_a_computed_run(session: AsyncSession, org) -> None:
