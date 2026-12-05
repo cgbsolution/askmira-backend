@@ -388,6 +388,8 @@ class MyAttendancePeriod(BaseModel):
     #: The workspace's local date, so "today" and "future" match the server.
     today: date
     date_of_joining: date | None = None
+    #: Their last working day, once they have one: later days are not theirs to mark.
+    date_of_exit: date | None = None
     shift_today: ShiftBrief | None = None
     #: Today's shift is the workspace default rather than an assignment.
     shift_today_is_default: bool = False

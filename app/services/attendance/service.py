@@ -1290,6 +1290,46 @@ async def _employee_name(session: AsyncSession, user: User, employee_id: uuid.UU
     )
 
 
+async def require_employed(
+    session: AsyncSession, user: User, employee_id: uuid.UUID, first: date, last: date
+) -> None:
+    """Refuse a day outside the person's employment.
+
+    Attendance is only ever computed from joining to the last working day
+    (`recompute_range` clips to it), so a correction outside it would be
+    accepted and then change nothing: HR would be told the day was marked
+    while the calendar stayed blank.
+    """
+    employee = await session.scalar(
+        tenant_scoped(select(Employee).where(Employee.id == employee_id), Employee, user)
+    )
+    if employee is None:
+        return
+    name = await _employee_name(session, user, employee_id)
+    if employee.status is EmploymentStatus.PRE_JOINING:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{name} has not joined yet, so there is no attendance to mark.",
+        )
+    if employee.date_of_joining is not None and first < employee.date_of_joining:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"{name} joined on {employee.date_of_joining:%d %b %Y}. Attendance cannot be "
+                f"marked for {first:%d %b %Y}, before they joined."
+            ),
+        )
+    if employee.date_of_exit is not None and last > employee.date_of_exit:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"{name}'s last working day was {employee.date_of_exit:%d %b %Y}. Attendance "
+                f"cannot be marked for {last:%d %b %Y}, after they left. If that exit date is "
+                "wrong, correct it on their profile first."
+            ),
+        )
+
+
 async def _close_waiting_requests(
     session: AsyncSession,
     user: User,
@@ -1428,6 +1468,7 @@ async def raise_regularisation(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="The corrected punch-out must be after the corrected punch-in.",
         )
+    await require_employed(session, user, employee_id, attendance_date, attendance_date)
     if not direct:
         duplicate = await session.scalar(
             tenant_scoped(
@@ -1687,7 +1728,11 @@ async def raise_regularisation_range(
         )
     picked = sorted({d for d in days if start <= d <= end}) if days is not None else None
     every_day = [start + timedelta(days=n) for n in range((end - start).days + 1)]
-    for day in picked if picked is not None else every_day:
+    considered = picked if picked is not None else every_day
+    if considered:
+        # Refused as a whole, before anything is written, rather than part-way.
+        await require_employed(session, user, employee_id, considered[0], considered[-1])
+    for day in considered:
         if resolver.resolve(employee_id, day).is_off(day) or day in holidays:
             continue
         if marking and recorded.get(day) is AttendanceStatus.ON_LEAVE:

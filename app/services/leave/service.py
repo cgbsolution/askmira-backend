@@ -1007,6 +1007,14 @@ async def _assess(
         # is their manager's to decide; HR does not see or decide it.
         assessment.problems = [_for_hr(p, _name(employee)) for p in assessment.problems]
         assessment.warnings = [w for w in assessment.warnings if not w.startswith("These dates")]
+    if employee.date_of_exit is not None and payload.end_date > employee.date_of_exit:
+        # Attendance stops at the last working day, so leave after it would
+        # take balance and change no day.
+        whose = "Your" if employee.id == user.employee_id else f"{_name(employee)}'s"
+        assessment.problems.append(
+            f"{whose} last working day is {employee.date_of_exit:%d %b %Y}. Leave cannot run "
+            "past it."
+        )
     if day_off:
         assessment.warnings.append(
             f"Once approved, these days are marked {leave_type.name} in attendance and paid. "

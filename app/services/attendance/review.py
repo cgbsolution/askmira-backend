@@ -362,6 +362,7 @@ async def my_period(
         days=day_reads,
         today=today,
         date_of_joining=employee.date_of_joining,
+        date_of_exit=employee.date_of_exit,
         shift_today=_brief(plan_today.shift) if plan_today.shift is not None else None,
         shift_today_is_default=plan_today.from_default,
         has_no_shift=plan_today.shift is None and not plan_today.roster_week_off,
@@ -421,6 +422,7 @@ def _day_tags(
             leave_pending=day in pending,
             scheduled_off=row is None and resolver.resolve(employee.id, day).is_off(day),
             date_of_joining=employee.date_of_joining,
+            date_of_exit=employee.date_of_exit,
         )
         if tag is not None:
             out.append(CalendarDayTag(day=day, tag=tag))

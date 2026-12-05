@@ -18,7 +18,7 @@ the same way and neither one guesses.
   what is known in advance, in the order the computation applies it: holiday,
   then the week off of the shift in force that day, then approved leave, then
   pending leave. A working day nobody has judged yet has no tag.
-- Days before the person joined have no tag.
+- Days before the person joined, and after their last working day, have no tag.
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ def day_tag(
     leave_pending: bool = False,
     scheduled_off: bool = False,
     date_of_joining: date | None = None,
+    date_of_exit: date | None = None,
 ) -> DayTag | None:
     """The tag for one day, or None when there is nothing to say yet.
 
@@ -54,6 +55,8 @@ def day_tag(
     as a weekly off.
     """
     if date_of_joining is not None and day < date_of_joining:
+        return None
+    if date_of_exit is not None and day > date_of_exit:
         return None
 
     if status is not None:
