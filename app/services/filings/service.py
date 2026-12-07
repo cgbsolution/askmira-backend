@@ -503,6 +503,11 @@ async def ecr_wage_rows(
     left off.
     """
     computed: list[tuple[Employee, _MonthPay, EcrWages]] = []
+    period_end = date(
+        run.period_year,
+        run.period_month,
+        calendar.monthrange(run.period_year, run.period_month)[1],
+    )
     for payslip, employee in rows:
         if not Decimal(str(payslip.pf_employee)) and not Decimal(str(payslip.pf_employer)):
             # No PF this month — a contractor, or someone excluded. They do not
@@ -525,6 +530,7 @@ async def ecr_wage_rows(
                 vpf=payslip.vpf,
                 paid_days=payslip.paid_days if payslip.working_days > 0 else None,
                 working_days=payslip.working_days if payslip.working_days > 0 else None,
+                period_end=period_end,
             )
         except WageError as exc:
             if errors is not None:
@@ -684,7 +690,11 @@ async def generate_arrear_ecr(
             if days is not None and days[1] > 0 and not elections[key]:
                 # A part month's pro-rated ceiling, as the month's own return had it.
                 month_ceiling = month_pf_ceiling(
-                    ceiling=ceiling, rules=rules.rules, paid_days=days[0], working_days=days[1]
+                    ceiling=ceiling,
+                    rules=rules.rules,
+                    paid_days=days[0],
+                    working_days=days[1],
+                    period_end=period_end,
                 ).ceiling
                 if month_ceiling != ceiling:
                     ceiling = month_ceiling

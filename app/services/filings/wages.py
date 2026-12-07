@@ -32,6 +32,7 @@ plausible default.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -118,6 +119,7 @@ def compute_ecr_wages(
     vpf: Decimal = ZERO,
     paid_days: Decimal | None = None,
     working_days: Decimal | None = None,
+    period_end: date | None = None,
 ) -> EcrWages:
     """The four wage figures and the contribution split for one ECR line.
 
@@ -138,6 +140,8 @@ def compute_ecr_wages(
         paid_days, working_days: the payslip's. Where the rule set pro-rates the
             ceiling for a part month (`prorate_wage_ceiling`), EPF wages are capped
             at the month's ceiling, as the payslip's PF was.
+        period_end: the month's last day, which decides whether the standard
+            part-month ceiling applies when the rule set does not say.
     """
     for name, value in (
         ("gross_earnings", gross_earnings),
@@ -164,7 +168,11 @@ def compute_ecr_wages(
     eps_rate = _rule(rules, "eps_rate")
     if paid_days is not None and working_days is not None and not pf_on_actual_wage:
         month = month_pf_ceiling(
-            ceiling=epf_ceiling, rules=rules, paid_days=paid_days, working_days=working_days
+            ceiling=epf_ceiling,
+            rules=rules,
+            paid_days=paid_days,
+            working_days=working_days,
+            period_end=period_end,
         )
         if month.ceiling != epf_ceiling:
             # A part month's EPF ceiling caps the pension and insurance wages too:

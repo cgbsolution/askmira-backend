@@ -36,7 +36,10 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from app.services.payroll.standards import STANDARD_PF_CEILING_PRORATION_FROM
+
 __all__ = [
+    "STANDARD_PF_CEILING_PRORATION_FROM",
     "BonusResult",
     "EsiContributionPeriod",
     "LwfResult",
@@ -50,6 +53,7 @@ __all__ = [
     "compute_vpf",
     "esi_contribution_period",
     "month_pf_ceiling",
+    "prorates_pf_ceiling",
     "resolve_pf_base",
     "resolve_professional_tax_state",
     "should_continue_esi",
@@ -601,22 +605,37 @@ def statutory_pf_ceiling(rules: dict[str, Any]) -> Decimal:
     raise StatutoryError("The PF rule set has no wage ceiling.")
 
 
-def month_pf_ceiling(
-    *, ceiling: Decimal, rules: dict[str, Any], paid_days: Decimal, working_days: Decimal
-) -> MonthPfCeiling:
-    """The PF ceiling for a month, pro-rated for unpaid days where the rule set says so.
+def prorates_pf_ceiling(rules: dict[str, Any], period_end: date | None) -> bool:
+    """Whether a part month's PF ceiling is pro-rated: the rule set's own
+    `prorate_wage_ceiling` when it says, else the standard from its date."""
+    if "prorate_wage_ceiling" in rules:
+        return bool(rules["prorate_wage_ceiling"])
+    return period_end is not None and period_end >= STANDARD_PF_CEILING_PRORATION_FROM
 
-    With `prorate_wage_ceiling` on, an employer that contributes above the
-    statutory ceiling (on 25,000, say) caps a part month at its share of that
-    ceiling - 23 of 30 days, 19,166.67 - as a manual register does. It is never
-    taken below the statutory ceiling (15,000): on wages up to it, PF is due on
-    every rupee actually paid. Off, or for a full month, the ceiling is the rule
-    set's. The payslip and the ECR both read this, so they cannot disagree.
+
+def month_pf_ceiling(
+    *,
+    ceiling: Decimal,
+    rules: dict[str, Any],
+    paid_days: Decimal,
+    working_days: Decimal,
+    period_end: date | None,
+) -> MonthPfCeiling:
+    """The PF ceiling for a month, pro-rated for unpaid days (`prorates_pf_ceiling`).
+
+    Pro-rated, a part month is capped at its share of the ceiling, as a manual
+    register does: 20 of 30 days of a 25,000 ceiling is 16,666.67, so basic
+    above the ceiling pays 2,000 (12%), not 3,000. A rule set that names
+    `statutory_wage_ceiling` (15,000, say) is never pro-rated below it: on wages
+    up to that floor, PF is due on every rupee actually paid. Not pro-rated, or
+    for a full month, the ceiling is the rule set's. The payslip, the ECR and PF
+    arrears all read this, so they cannot disagree.
     """
     unchanged = MonthPfCeiling(ceiling=ceiling, full=ceiling, prorated=False, floored=False)
-    if not rules.get("prorate_wage_ceiling") or working_days <= 0 or paid_days >= working_days:
+    if not prorates_pf_ceiling(rules, period_end) or working_days <= 0 or paid_days >= working_days:
         return unchanged
-    floor = min(statutory_pf_ceiling(rules), ceiling)
+    named_floor = rules.get("statutory_wage_ceiling")
+    floor = min(Decimal(str(named_floor)), ceiling) if named_floor is not None else ZERO
     share = _money(ceiling * max(paid_days, ZERO) / working_days)
     if share >= floor:
         return MonthPfCeiling(

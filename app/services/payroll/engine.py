@@ -811,13 +811,16 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
 
         # A tenant may opt out of the ceiling at the rule-set level, and an
         # individual employee may elect PF on actual wages. Both are configuration.
-        # A part month may also move the ceiling itself (`prorate_wage_ceiling`).
+        # A part month moves the ceiling itself: 20 of 30 days caps PF at
+        # 16,666.67 of a 25,000 ceiling (standard from 1 Nov 2026; a version's
+        # `prorate_wage_ceiling` says otherwise).
         with _statutory_errors():
             month_ceiling = month_pf_ceiling(
                 ceiling=pf_ceiling,
                 rules=pf_rules.rules,
                 paid_days=paid_days,
                 working_days=working_days,
+                period_end=payroll_input.period_end,
             )
             resolved_base = resolve_pf_base(
                 wage_base=pf_wage_base,
@@ -858,6 +861,10 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
             if election is not None and election.on_actual_wage
             else min(pf_wage_base, statutory_ceiling)
         )
+        # A part month's pro-rated ceiling is the month's limit too, so a typed
+        # 3,000 for 20 of 30 days is 2,000, not raised back to 3,000.
+        if month_ceiling.prorated and not (election is not None and election.on_actual_wage):
+            legal_base = min(legal_base, month_ceiling.ceiling)
         if "pf" in overrides:
             pf_employee = _typed(
                 "pf",

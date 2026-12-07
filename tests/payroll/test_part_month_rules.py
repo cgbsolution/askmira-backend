@@ -11,9 +11,12 @@ Three differences between that register and AskMiraa's, each a rule:
 - **Pro-rated amounts carried paise.** The register rounds each to the rupee, as
   the salary structure says; the standard (and a version saying "structure")
   does the same.
-- **The PF ceiling for a part month.** With `prorate_wage_ceiling` a ceiling
-  above the statutory one is pro-rated for unpaid days, never below the
-  statutory floor. The ECR caps EPF (and EPS, EDLI) wages the same way.
+- **The PF ceiling for a part month.** From November 2026 every workspace
+  pro-rates the ceiling for unpaid days: 20 of 30 days of a 25,000 ceiling is
+  16,666.67, so PF is 2,000 and employer PF 2,167, not 3,000 and 3,250. A PF
+  version saying `prorate_wage_ceiling: false` keeps the full ceiling; one
+  naming `statutory_wage_ceiling` is never pro-rated below it. The ECR caps EPF
+  (and EPS, EDLI) wages the same way.
 
 Figures are November 2026's (30 days).
 """
@@ -272,15 +275,25 @@ def test_a_typed_pf_is_a_full_months_figure_without_the_rules() -> None:
     salary = cgb_salary("50000", "20000", "25000", "0", _typed("PF_MANUAL", "3000"))
     assert november(salary, paid=3, rules=OFF).pf_employee == Decimal("3000.00")
     assert november(salary, paid=3, month=(2026, 9)).pf_employee == Decimal("3000.00")
-    # The standard pro-rates it: 12% of the 5,000 Basic paid.
-    assert november(salary, paid=3).pf_employee == Decimal("600.00")
+    # The standard pro-rates it, with the ceiling: 3,000 x 3/30 = 300, 12% of
+    # the month's 2,500 share of the 25,000 ceiling.
+    assert november(salary, paid=3).pf_employee == Decimal("300.00")
 
 
 def test_a_typed_pf_is_pro_rated_but_never_below_the_legal_minimum() -> None:
     salary = cgb_salary("50000", "20000", "25000", "0", _typed("PF_MANUAL", "3000"))
-    result = november(salary, paid=3, rules={"proration": proration()})
-    # 3,000 x 3/30 is 300, but PF is due on every rupee of the 5,000 Basic paid:
-    # 12% of 5,000 = 600.
+    # Without a named floor the month's ceiling is 2,500: 3,000 x 3/30 = 300.
+    assert november(salary, paid=3, rules={"proration": proration()}).pf_employee == Decimal(
+        "300.00"
+    )
+    result = november(
+        salary,
+        paid=3,
+        rules={"proration": proration()},
+        pf=dict(PF25, statutory_wage_ceiling=15000),
+    )
+    # With a 15,000 floor named, PF is due on every rupee of the 5,000 Basic
+    # paid: 12% of 5,000 = 600, not 300.
     assert amount(result, "BASIC") == Decimal("5000.00")
     assert result.pf_employee == Decimal("600.00")
     line = next(line for line in result.lines if line.code == "PF_EMPLOYEE")
@@ -290,8 +303,8 @@ def test_a_typed_pf_is_pro_rated_but_never_below_the_legal_minimum() -> None:
 def test_a_typed_pf_above_the_legal_minimum_is_simply_pro_rated() -> None:
     salary = cgb_salary("50000", "20000", "25000", "0", _typed("PF_MANUAL", "3000"))
     result = november(salary, paid=23, rules={"proration": proration()})
-    # 3,000 x 23/30 = 2,300; the legal minimum on 38,333 paid is 12% of 25,000.
-    assert result.pf_employee == Decimal("3000.00")
+    # 3,000 x 23/30 = 2,300: 12% of the month's 19,166.67 share of the ceiling.
+    assert result.pf_employee == Decimal("2300.00")
     result = november(
         salary,
         paid=23,
@@ -318,7 +331,7 @@ def test_a_typed_employer_pf_is_pro_rated_too() -> None:
         _typed("PF_ER_MANUAL", "3000", C),
     )
     result = november(salary, paid=29, rules={"proration": proration()})
-    assert result.pf_employee == Decimal("3000.00")  # 2,900, below the 3,000 legal minimum
+    assert result.pf_employee == Decimal("2900.00")  # 3,000 x 29/30
     result = november(
         salary,
         paid=29,
@@ -363,10 +376,48 @@ def test_typed_pt_and_tds_are_never_pro_rated() -> None:
 PRORATED_25 = dict(PF25, prorate_wage_ceiling=True, statutory_wage_ceiling=15000)
 
 
-def test_the_ceiling_is_not_pro_rated_unless_the_rule_set_says_so() -> None:
-    # Rahul: Basic 40,000, 23 of 30 days: 30,666.67 paid, capped at 25,000.
-    result = november(cgb_salary("40000", "16000", "20000", "0"), paid=23)
-    assert result.pf_employee == Decimal("3000.00")
+def test_from_november_the_ceiling_is_pro_rated_unless_the_rule_set_says_not() -> None:
+    # Rahul: Basic 40,000, 23 of 30 days: 30,666.67 paid. The standard caps it
+    # at 25,000 x 23/30 = 19,166.67, with no PF version saying so.
+    salary = cgb_salary("40000", "16000", "20000", "0")
+    result = november(salary, paid=23)
+    assert result.pf_employee == Decimal("2300.00")
+    assert result.pf_employer == Decimal("2492.00")
+    line = next(line for line in result.lines if line.code == "PF_EMPLOYEE")
+    assert "ceiling 25000 pro-rated for 23/30 days" in line.basis
+    # A version that says no keeps the full ceiling; so does a month before
+    # the standard, recomputed as it was paid.
+    off = dict(PF25, prorate_wage_ceiling=False)
+    assert november(salary, paid=23, pf=off).pf_employee == Decimal("3000.00")
+    assert november(salary, paid=23, month=(2026, 9)).pf_employee == Decimal("3000.00")
+
+
+def test_basic_above_the_ceiling_for_20_of_30_days_pays_2000_and_2167() -> None:
+    # CDL23-424's revision: Basic 25,833, above the 25,000 ceiling. 20 of 30
+    # days pays 17,222 Basic, capped at 25,000 x 20/30 = 16,666.67: PF is
+    # 2,000 (3,000 x 20/30), employer PF 13% = 2,166.67, rounded up to 2,167.
+    salary = cgb_salary("25833", "10334", "11007", "0")
+    result = november(salary, paid=20)
+    assert amount(result, "BASIC") == Decimal("17222.00")
+    assert result.pf_employee == Decimal("2000.00")
+    assert result.pf_employer == Decimal("2167.00")
+    assert result.pf_employer_charges == Decimal("167.00")
+    # A full month is still capped at 3,000 and 3,250.
+    full = november(salary, paid=30)
+    assert (full.pf_employee, full.pf_employer) == (Decimal("3000.00"), Decimal("3250.00"))
+    # Typed on the Salary master as 3,000 and 3,250, the same month comes to the same.
+    typed = cgb_salary(
+        "25833",
+        "10334",
+        "11007",
+        "0",
+        _typed("PF_MANUAL", "3000"),
+        _typed("PF_ER_MANUAL", "3250", C),
+    )
+    result = november(typed, paid=20)
+    assert result.pf_employee == Decimal("2000.00")
+    assert result.pf_employer == Decimal("2167.00")
+    assert result.pf_employer_charges == Decimal("167.00")
 
 
 def test_a_pro_rated_ceiling_follows_the_register() -> None:
@@ -394,29 +445,42 @@ def test_a_pro_rated_ceiling_never_goes_below_the_statutory_floor() -> None:
     assert "held at the statutory 15000" in line.basis
 
 
-def test_without_a_named_floor_the_eps_ceiling_is_the_statutory_one() -> None:
-    # A rule set whose EPS ceiling is 25,000 has nothing to pro-rate down to.
-    rules = dict(PF25, prorate_wage_ceiling=True)
-    result = november(cgb_salary("40000", "16000", "20000", "0"), paid=23, pf=rules)
-    assert result.pf_employee == Decimal("3000.00")
+def test_without_a_named_floor_a_part_month_is_pro_rated_all_the_way() -> None:
+    # CGB's rule set: EPS and EDLI ceilings of 25,000 too, no floor named.
+    result = november(cgb_salary("40000", "16000", "20000", "0"), paid=23)
+    assert result.pf_employee == Decimal("2300.00")
+    # 12 days of Basic 60,000: 25,000 x 12/30 = 10,000, not held at 15,000.
+    result = november(cgb_salary("60000", "24000", "30000", "0"), paid=12)
+    assert result.pf_employee == Decimal("1200.00")
 
 
-def test_month_pf_ceiling_needs_unpaid_days_and_the_switch() -> None:
+def test_month_pf_ceiling_needs_unpaid_days_and_the_switch_or_the_standard() -> None:
     full = Decimal(25000)
-    assert (
-        month_pf_ceiling(
-            ceiling=full, rules=PRORATED_25, paid_days=Decimal(30), working_days=Decimal(30)
+    november_end, september_end = date(2026, 11, 30), date(2026, 9, 30)
+
+    def ceiling(rules, paid, period_end=november_end):
+        return month_pf_ceiling(
+            ceiling=full,
+            rules=rules,
+            paid_days=Decimal(paid),
+            working_days=Decimal(30),
+            period_end=period_end,
         ).ceiling
-        == full
-    )
-    assert (
-        month_pf_ceiling(
-            ceiling=full, rules=PF25, paid_days=Decimal(23), working_days=Decimal(30)
-        ).ceiling
-        == full
-    )
+
+    assert ceiling(PRORATED_25, 30) == full
+    # The standard from 1 Nov 2026, with nothing in the rules.
+    assert ceiling(PF25, 23) == Decimal("19166.67")
+    assert ceiling(PF25, 23, september_end) == full
+    assert ceiling(PF25, 23, None) == full
+    assert ceiling(dict(PF25, prorate_wage_ceiling=False), 23) == full
+    # The switch on pro-rates a month before the standard too.
+    assert ceiling(PRORATED_25, 23, september_end) == Decimal("19166.67")
     month = month_pf_ceiling(
-        ceiling=full, rules=PRORATED_25, paid_days=Decimal("22.5"), working_days=Decimal(30)
+        ceiling=full,
+        rules=PRORATED_25,
+        paid_days=Decimal("22.5"),
+        working_days=Decimal(30),
+        period_end=november_end,
     )
     assert month.ceiling == Decimal("18750.00") and month.prorated and not month.floored
 
@@ -447,6 +511,31 @@ def test_the_ecr_caps_epf_eps_and_edli_wages_at_the_months_ceiling() -> None:
         lop_days=Decimal(7),
     )
     assert plain.epf_wages == Decimal("25000.00")
+
+
+def test_the_ecr_reads_the_standard_part_month_ceiling_from_november() -> None:
+    # 20 of 30 days above the ceiling: payroll took 2,000, so the return files
+    # EPF wages of 16,666.67, not 25,000, with no PF version saying so.
+    def ecr(period_end):
+        return compute_ecr_wages(
+            rules=PF25,
+            gross_earnings=Decimal("34444.00"),
+            pf_wage_base=Decimal("17222.00"),
+            pf_employee=Decimal("2000.00"),
+            pf_employer=Decimal("2000.00"),
+            lop_days=Decimal(10),
+            paid_days=Decimal(20),
+            working_days=Decimal(30),
+            period_end=period_end,
+        )
+
+    wages = ecr(date(2026, 11, 30))
+    assert wages.epf_wages == Decimal("16666.67")
+    assert wages.eps_wages == Decimal("16666.67")
+    assert wages.edli_wages == Decimal("16666.67")
+    assert wages.eps_contribution + wages.employer_epf_share == Decimal("2000.00")
+    # A month before the standard files on the full ceiling, as it was paid.
+    assert ecr(date(2026, 10, 31)).epf_wages == Decimal("17222.00")
 
 
 # ── What a version must look like to be entered ─────────────────────────────

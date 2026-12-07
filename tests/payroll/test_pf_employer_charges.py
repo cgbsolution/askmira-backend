@@ -125,11 +125,12 @@ def test_a_typed_zero_employer_pf_has_no_charges() -> None:
 
 
 def test_a_part_month_charges_on_the_pro_rated_ceiling_wages() -> None:
-    # 15 of 30 days of Basic 45,256 is 22,628, under the ceiling: 13% is 2,941.64.
+    # 15 of 30 days of Basic 45,256 is 22,628, above the month's 12,500 share of
+    # the 25,000 ceiling: 12% is 1,500 and 13% 1,625.
     result = month(above_ceiling(), not_employed_days=Decimal(15))
-    assert result.pf_employee == Decimal("2715.00")
-    assert result.pf_employer == Decimal("2942.00")
-    assert result.pf_employer_charges == Decimal("227.00")
+    assert result.pf_employee == Decimal("1500.00")
+    assert result.pf_employer == Decimal("1625.00")
+    assert result.pf_employer_charges == Decimal("125.00")
 
 
 def test_the_pf_return_files_the_contribution_without_the_charges() -> None:
