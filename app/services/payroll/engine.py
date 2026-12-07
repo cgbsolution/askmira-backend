@@ -25,7 +25,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from app.models.payroll import (
@@ -92,6 +92,16 @@ STANDARD_PRORATION_CODES = (
 )
 STANDARD_PRORATION_ROUNDING = "structure"
 STANDARD_PRORATION_FROM = date(2026, 11, 1)
+#: The PF admin and EDLI charges (0.5% + 0.5%) the employer pays on top of its
+#: 12% contribution, so employer PF is 13% of PF wages: 3,250 at the 25,000
+#: ceiling, as CTC sheets and registers show it. Every workspace gets it for
+#: periods ending on or after `STANDARD_PF_CHARGES_FROM`, with no PF version
+#: saying otherwise; a PF version's own `employer_charges_rate` replaces it (0
+#: turns it off). The charges sit in the payslip's employer PF and are kept
+#: apart (`pf_employer_charges`): the PF return files the contribution alone.
+STANDARD_PF_CHARGES_RATE = Decimal("1")
+STANDARD_PF_CHARGES_FROM = date(2026, 11, 1)
+PF_CHARGES_KEY = "employer_charges_rate"
 #: Typed statutory amounts that are a full month's figure, so a part month
 #: pro-rates them. Professional Tax is a slab, LWF a fixed levy and TDS the
 #: month's tax: those are never pro-rated.
@@ -275,6 +285,22 @@ def _contribution(
     return (wage * rate / Decimal(100)).quantize(_WHOLE_RUPEE, rounding=mode).quantize(_RUPEE)
 
 
+def _pf_with_charges(rule_set: PayrollRuleSet, base: Decimal, rate: Decimal) -> Decimal:
+    """Employer PF with its admin and EDLI charges (13%) on a wage, rounded up to
+    the rupee as a CTC sheet rounds it; to the paisa where the PF rules pay paise."""
+    if str(rule_set.rules.get("contribution_rounding", "nearest_rupee")) == "paise":
+        return _money(base * rate / Decimal(100))
+    wage = base.quantize(_WHOLE_RUPEE, rounding=ROUND_HALF_UP)
+    return (
+        (wage * rate / Decimal(100)).quantize(_WHOLE_RUPEE, rounding=ROUND_CEILING).quantize(_RUPEE)
+    )
+
+
+def _percent(rate: Decimal) -> str:
+    """12.00 → "12", 0.50 → "0.5": a rate as a person writes it."""
+    return format(rate.normalize(), "f")
+
+
 def _fund_rounded(
     rule_set: PayrollRuleSet | None, amount: Decimal, default_rounding: str
 ) -> Decimal:
@@ -427,6 +453,9 @@ class PayrollComputation:
     lwf_employee: Decimal = Decimal(0)
     lwf_employer: Decimal = Decimal(0)
     vpf: Decimal = Decimal(0)
+    #: The PF admin and EDLI charges inside `pf_employer`. The PF return files
+    #: `pf_employer` less these: they are not the member's contribution.
+    pf_employer_charges: Decimal = Decimal(0)
 
     lines: list[ComputedLine] = field(default_factory=list)
     # Things payroll declined to decide alone. A non-empty list does not stop
@@ -467,6 +496,24 @@ def _require_rule_set(rule_sets: dict[str, PayrollRuleSet], rule_type: str) -> P
             "been approved by a Compliance SME. Payroll will not compute against it."
         )
     return rule_set
+
+
+def pf_charges_rate(rules: dict[str, Any], period_end: date) -> Decimal:
+    """The admin + EDLI charges on PF wages, in percent, for a period ending on
+    `period_end`: the PF version's own `employer_charges_rate`, else the standard
+    from its date, else nothing (earlier months compute as they were paid)."""
+    if PF_CHARGES_KEY in rules:
+        try:
+            rate = Decimal(str(rules[PF_CHARGES_KEY]))
+        except InvalidOperation:
+            rate = Decimal("NaN")
+        if not rate.is_finite() or rate < 0:
+            raise PayrollRuleError(
+                f"The PF rule set's {PF_CHARGES_KEY} '{rules[PF_CHARGES_KEY]}' is not a "
+                "percentage of 0 or more."
+            )
+        return rate
+    return STANDARD_PF_CHARGES_RATE if period_end >= STANDARD_PF_CHARGES_FROM else _ZERO
 
 
 def _rule(rule_set: PayrollRuleSet, key: str) -> Decimal:
@@ -753,8 +800,8 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
     # month's PF was taken on the structure by the regular run.
     pf_rules: PayrollRuleSet | None = None
     pf_base = _ZERO
-    pf_employee = pf_employer = vpf = _ZERO
-    pf_employee_rate = pf_employer_rate = _ZERO
+    pf_employee = pf_employer = pf_charges = vpf = _ZERO
+    pf_employee_rate = pf_employer_rate = pf_charges_pct = _ZERO
     pf_ceiling_shown = ""
     if supplementary is None:
         pf_rules = _require_rule_set(payroll_input.rule_sets, "pf")
@@ -792,6 +839,17 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
 
         pf_employee = _contribution(pf_rules, pf_base, pf_employee_rate, "nearest_rupee")
         pf_employer = _contribution(pf_rules, pf_base, pf_employer_rate, "nearest_rupee")
+        # The admin and EDLI charges ride on the employer's PF, on the same
+        # wages: 12% + 1% = 13%, the whole rounded up as a CTC sheet rounds its
+        # 13%. The contribution inside it is still the 12% the PF return files.
+        # Nothing on top where the employer contributes nothing.
+        if pf_employer_rate > 0:
+            pf_charges_pct = pf_charges_rate(pf_rules.rules, payroll_input.period_end)
+        pf_total_rate = pf_employer_rate + pf_charges_pct
+        if pf_charges_pct:
+            with_charges = _pf_with_charges(pf_rules, pf_base, pf_total_rate)
+            pf_charges = max(with_charges - pf_employer, _ZERO)
+            pf_employer += pf_charges
         # What the law requires on the wages actually paid: on every rupee up to
         # the statutory ceiling, or all of it under an actual-wage election.
         election = payroll_input.pf_election
@@ -808,12 +866,24 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
                 _contribution(pf_rules, legal_base, pf_employee_rate, "nearest_rupee"),
             )
         if "pf_employer" in overrides:
+            # A typed employer PF is the whole of it, as the Salary master shows
+            # it (charges included), split between contribution and charges in
+            # the rules' proportion: 3,250 is 3,000 + 250.
             pf_employer = _typed(
                 "pf_employer",
                 pf_rules,
                 "nearest_rupee",
-                _contribution(pf_rules, legal_base, pf_employer_rate, "nearest_rupee"),
+                _contribution(pf_rules, legal_base, pf_total_rate, "nearest_rupee"),
             )
+            pf_charges = _ZERO
+            if pf_charges_pct and pf_employer > 0:
+                contribution = _fund_rounded(
+                    pf_rules, pf_employer * pf_employer_rate / pf_total_rate, "nearest_rupee"
+                )
+                pf_charges = max(pf_employer - contribution, _ZERO)
+                override_basis["pf_employer"] += (
+                    f", of which {pf_charges} admin/EDLI ({_percent(pf_charges_pct)}%)"
+                )
 
         # Voluntary PF is an *additional employee* contribution on the full wage
         # base. It never moves the employer's — treating it as a matched
@@ -1168,6 +1238,12 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
                     pf_employer,
                     override_basis["pf_employer"]
                     if "pf_employer" in overrides
+                    else (
+                        f"{_percent(pf_employer_rate + pf_charges_pct)}% of PF wages "
+                        f"{pf_wages_shown}{pf_ceiling_shown} ({_percent(pf_employer_rate)}% PF + "
+                        f"{_percent(pf_charges_pct)}% admin/EDLI)"
+                    )
+                    if pf_charges_pct
                     else f"{pf_employer_rate}% of PF wages {pf_wages_shown}{pf_ceiling_shown}",
                     str(pf_rules.id),
                 ),
@@ -1314,6 +1390,7 @@ def compute_payroll(payroll_input: PayrollInput) -> PayrollComputation:
         esi_wage_base=_money(contribution_base),
         pf_employee=pf_employee,
         pf_employer=pf_employer,
+        pf_employer_charges=pf_charges,
         esi_employee=esi_employee,
         esi_employer=esi_employer,
         professional_tax=professional_tax,

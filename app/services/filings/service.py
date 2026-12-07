@@ -175,6 +175,8 @@ class _MonthPay:
     pf_wage_base: Decimal
     esi_wage_base: Decimal
     pf_employee: Decimal
+    #: The employer's contribution: the payslips' employer PF less the admin
+    #: and EDLI charges inside it, which are not filed per member.
     pf_employer: Decimal
     esi_employee: Decimal
     esi_employer: Decimal
@@ -191,6 +193,12 @@ class _MonthPay:
 
 def _as_decimal(value: object) -> Decimal:
     return Decimal(str(value))
+
+
+def _pf_contribution(payslip: Payslip) -> Decimal:
+    """The employer's PF contribution on a payslip, which is what the ECR files:
+    its employer PF less the admin and EDLI charges payroll put inside it."""
+    return _as_decimal(payslip.pf_employer) - _as_decimal(payslip.pf_employer_charges or 0)
 
 
 def _wage_lines(payslip: Payslip) -> Decimal:
@@ -238,7 +246,7 @@ async def _payslips(
                     pf_wage_base=_as_decimal(payslip.pf_wage_base),
                     esi_wage_base=_as_decimal(payslip.esi_wage_base),
                     pf_employee=_as_decimal(payslip.pf_employee),
-                    pf_employer=_as_decimal(payslip.pf_employer),
+                    pf_employer=_pf_contribution(payslip),
                     esi_employee=_as_decimal(payslip.esi_employee),
                     esi_employer=_as_decimal(payslip.esi_employer),
                     professional_tax=_as_decimal(payslip.professional_tax),
@@ -257,7 +265,7 @@ async def _payslips(
         pay.pf_wage_base += _as_decimal(payslip.pf_wage_base)
         pay.esi_wage_base += _as_decimal(payslip.esi_wage_base)
         pay.pf_employee += _as_decimal(payslip.pf_employee)
-        pay.pf_employer += _as_decimal(payslip.pf_employer)
+        pay.pf_employer += _pf_contribution(payslip)
         pay.esi_employee += _as_decimal(payslip.esi_employee)
         pay.esi_employer += _as_decimal(payslip.esi_employer)
         pay.professional_tax += _as_decimal(payslip.professional_tax)

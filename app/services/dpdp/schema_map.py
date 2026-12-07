@@ -364,6 +364,10 @@ TABLES: dict[str, TableClassification] = {
     "payroll_runs": _none(
         "A run's header: period, status, totals. The per-person amounts are in payslips."
     ),
+    "reimbursement_runs": _none(
+        "A reimbursement run's header: company, month, status, totals and what each "
+        "source said (claims named by id only). The per-person amounts are in its lines."
+    ),
     "attendance_period_locks": _none("Which attendance periods are frozen."),
     "ledger_mappings": _none(
         "Which accounting ledger each payslip line code posts to. Configuration."
@@ -500,6 +504,8 @@ TABLES: dict[str, TableClassification] = {
     "arrear_lines": _p(EMP, "compensation"),
     "flexi_declarations": _p(EMP, "compensation"),
     "reimbursement_claims": _p(EMP, "compensation"),
+    # Who a reimbursement run pays back, how much, and for which claim.
+    "reimbursement_run_lines": _p(EMP, "compensation"),
     "encashment_requests": _p(EMP, "leave"),
     "loan_accounts": _p(EMP, "compensation"),
     "payroll_adjustments": _p(EMP, "compensation"),
@@ -802,7 +808,7 @@ TABLES: dict[str, TableClassification] = {
         "communication",
         {"push_token_hash": "account_security", "push_token_encrypted": "account_security"},
     ),
-    # An Expense Genie claim paid with salary: whose, how much, in which run.
+    # An Expense Genie claim paid by AskMiraa: whose, how much, in which run.
     "linked_claim_payments": _p(EMP, "compensation"),
     # Where a person's Slack or Teams messages go: their email and the chat address there.
     "chat_recipients": _p(USER, "communication", {"email": "identity"}),

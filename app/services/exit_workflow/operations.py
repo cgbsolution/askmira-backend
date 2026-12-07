@@ -701,8 +701,8 @@ async def open_claims(
 ) -> tuple[list[ReimbursementClaim], list[ExpenseClaim]]:
     """Claims owed to the leaver and not yet paid anywhere: what F&F must settle.
 
-    The same tests payroll applies before paying a claim, so a claim is due in
-    exactly one place. An expense claim on a trip whose travel advance is still
+    The same tests a reimbursement run applies before paying a claim, so a claim
+    is due in exactly one place. An expense claim on a trip whose travel advance is still
     open is left out: settling that advance decides what is owed for the trip.
     """
     flexi = list(
@@ -713,6 +713,7 @@ async def open_claims(
                         ReimbursementClaim.employee_id == employee_id,
                         ReimbursementClaim.status.in_([ClaimStatus.VERIFIED, ClaimStatus.PARTIAL]),
                         ReimbursementClaim.paid_in_run_id.is_(None),
+                        ReimbursementClaim.paid_in_reimbursement_run_id.is_(None),
                         ReimbursementClaim.settled_in_settlement_id.is_(None),
                     ),
                     ReimbursementClaim,
@@ -729,6 +730,7 @@ async def open_claims(
                         ExpenseClaim.employee_id == employee_id,
                         ExpenseClaim.status == ExpenseClaimStatusEnum.APPROVED,
                         ExpenseClaim.reimbursed_in_run_id.is_(None),
+                        ExpenseClaim.reimbursed_in_reimbursement_run_id.is_(None),
                         ExpenseClaim.advance_settlement_id.is_(None),
                         ExpenseClaim.settled_in_settlement_id.is_(None),
                         ExpenseClaim.amount > 0,

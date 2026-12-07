@@ -373,7 +373,9 @@ def test_a_pro_rated_ceiling_follows_the_register() -> None:
     salary = cgb_salary("40000", "16000", "20000", "0")
     result = november(salary, paid=23, pf=PRORATED_25)
     assert result.pf_employee == Decimal("2300.00")  # 12% of 25,000 x 23/30
-    assert result.pf_employer == Decimal("2300.00")
+    # Employer: 13% (12% PF + 1% admin/EDLI) of the same 19,167, rounded up.
+    assert result.pf_employer == Decimal("2492.00")
+    assert result.pf_employer_charges == Decimal("192.00")
     line = next(line for line in result.lines if line.code == "PF_EMPLOYEE")
     assert "ceiling 25000 pro-rated for 23/30 days" in line.basis
     assert november(salary, paid=26, pf=PRORATED_25).pf_employee == Decimal("2600.00")

@@ -79,7 +79,9 @@ def month(salary, esi_rules: dict, *, not_employed: int = 0, lop: int = 0):
 def test_pf_is_capped_at_25000_not_15000() -> None:
     result = month(cgb_salary("45256", "18103", "21727", "0"), ESI)
     assert result.pf_employee == Decimal("3000.00")
-    assert result.pf_employer == Decimal("3000.00")
+    # 12% + 1% admin/EDLI from November 2026: 3,250, of which 3,000 is filed.
+    assert result.pf_employer == Decimal("3250.00")
+    assert result.pf_employer_charges == Decimal("250.00")
 
 
 def test_pf_below_the_new_ceiling_is_on_the_whole_basic() -> None:

@@ -1,9 +1,10 @@
-"""Approved expense claims, paid at cost in the next payroll run.
+"""Approved expense claims, paid at cost in the reimbursement run, never with salary.
 
-What these hold: the line is a non-taxable reimbursement that moves net pay and
-nothing else; it is traceable to the claim it pays; the provider is registered
-so an approved run consumes it; and income a run pays itself is not counted a
-second time by the TDS projection.
+What these hold: the line is a non-taxable reimbursement traceable to the claim
+it pays; the claim sources belong to the reimbursement run and no longer to the
+payroll run, and a payroll run computed before that change cannot be approved
+with them; a reimbursement-kind line is cash, never wages; and income a run pays
+itself is not counted a second time by the TDS projection.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from decimal import Decimal
 import pytest
 
 from app.models.payroll import CalculationType
-from app.services.payroll import inputs
+from app.services.payroll import inputs, reimbursement_sources
 from app.services.payroll.engine import InputKind, PayrollInput, compute_payroll
 from app.services.payroll.salary_structure import resolve_ctc
 from app.services.payroll.tds import PriorPay, TdsContext, without_income_paid_by_payroll
@@ -58,7 +59,7 @@ def tds_context(base: ProjectionInput | None = None) -> TdsContext:
 
 
 def claim_line(amount: str = "4250.50"):
-    return inputs.expense_claim_line(
+    return reimbursement_sources.expense_claim_line(
         claim_id=uuid.UUID(int=7),
         category_key="local_travel",
         amount=Decimal(amount),
@@ -78,7 +79,7 @@ def test_an_expense_claim_is_a_non_taxable_reimbursement_traced_to_its_claim() -
 
 
 def test_a_foreign_claim_says_what_was_spent() -> None:
-    line = inputs.expense_claim_line(
+    line = reimbursement_sources.expense_claim_line(
         claim_id=uuid.uuid4(),
         category_key="hotel",
         amount=Decimal("9420.00"),
@@ -91,14 +92,14 @@ def test_a_foreign_claim_says_what_was_spent() -> None:
 
 def test_a_float_amount_is_refused() -> None:
     with pytest.raises(TypeError):
-        inputs.expense_claim_line(
+        reimbursement_sources.expense_claim_line(
             claim_id=uuid.uuid4(), category_key="taxi", amount=4250.5,  # type: ignore[arg-type]
             incurred_on=date(2026, 9, 2),
         )
 
 
 def test_an_advance_balance_is_a_non_taxable_reimbursement() -> None:
-    line = inputs.advance_refund_line(
+    line = reimbursement_sources.advance_refund_line(
         settlement_id=uuid.UUID(int=9),
         refund_amount=Decimal("1800.00"),
         advance_amount=Decimal("10000.00"),
@@ -111,7 +112,9 @@ def test_an_advance_balance_is_a_non_taxable_reimbursement() -> None:
     assert line.code == "ADVANCE_REFUND"
 
 
-def test_the_claim_raises_net_pay_and_nothing_else(pf_rules) -> None:
+def test_a_reimbursement_kind_line_is_cash_not_wages(pf_rules) -> None:
+    """The engine still pays a reimbursement-kind line (an arrears refund of
+    statutory deductions is one) as cash outside the wage bases."""
     def run(extra):
         return compute_payroll(
             PayrollInput(
@@ -137,11 +140,38 @@ def test_the_claim_raises_net_pay_and_nothing_else(pf_rules) -> None:
     assert computed.as_dict()["amount"] == "4250.50"
 
 
-def test_both_providers_are_registered_and_consumed_by_source() -> None:
+CLAIM_KEYS = {"reimbursements", "expense_claims", "expense_genie_claims", "advance_refunds"}
+CLAIM_TYPES = {"reimbursement_claim", "expense_claim", "expense_genie_claim", "advance_refund"}
+
+
+def test_the_payroll_run_no_longer_collects_any_claim() -> None:
     keys = {provider.key for provider in inputs.PROVIDERS}
-    assert {"expense_claims", "advance_refunds"} <= keys
-    assert isinstance(inputs._BY_SOURCE["expense_claim"], inputs.ExpenseClaimProvider)
-    assert isinstance(inputs._BY_SOURCE["advance_refund"], inputs.AdvanceRefundProvider)
+    assert not keys & CLAIM_KEYS
+    assert not set(inputs.PROVIDER_KEYS) & CLAIM_KEYS, "an off-cycle run cannot pick them"
+    assert not set(inputs._BY_SOURCE) & CLAIM_TYPES
+
+
+def test_the_reimbursement_run_collects_every_claim() -> None:
+    assert {source.key for source in reimbursement_sources.SOURCES} == CLAIM_KEYS
+    assert reimbursement_sources.SOURCE_TYPES == CLAIM_TYPES
+    assert inputs.PAID_IN_REIMBURSEMENT_RUNS == reimbursement_sources.SOURCE_TYPES
+    assert isinstance(
+        reimbursement_sources.BY_SOURCE_TYPE["expense_claim"],
+        reimbursement_sources.ExpenseClaimSource,
+    )
+    assert isinstance(
+        reimbursement_sources.BY_SOURCE_TYPE["advance_refund"],
+        reimbursement_sources.AdvanceBalanceSource,
+    )
+
+
+@pytest.mark.parametrize("source_type", sorted(CLAIM_TYPES))
+async def test_a_payroll_run_computed_with_claims_must_be_recomputed(source_type) -> None:
+    """A run computed before claims left payroll still has their lines: approving
+    it would pay them with salary, so the approval refuses before touching anything."""
+    line = {"name": "Expense reimbursement: Taxi", "source": {"type": source_type, "id": "x"}}
+    with pytest.raises(inputs.InputConsumedElsewhereError, match="reimbursement run"):
+        await inputs.consume_inputs(None, None, None, [line])  # type: ignore[arg-type]
 
 
 def test_income_the_run_pays_itself_is_not_projected_twice() -> None:

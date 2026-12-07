@@ -924,7 +924,10 @@ def _register_row(
             "pf_wage_base": Decimal(str(payslip.pf_wage_base)),
             "employee_contribution": Decimal(str(payslip.pf_employee)),
             "voluntary_contribution": Decimal(str(payslip.vpf)),
-            "employer_contribution": Decimal(str(payslip.pf_employer)),
+            # The contribution: the admin and EDLI charges inside the payslip's
+            # employer PF are not the member's.
+            "employer_contribution": Decimal(str(payslip.pf_employer))
+            - Decimal(str(getattr(payslip, "pf_employer_charges", 0) or 0)),
             "period": period,
         }
 

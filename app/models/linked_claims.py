@@ -1,9 +1,10 @@
 """Expense Genie claims paid with salary in AskMiraa payroll.
 
-With Expense Genie linked, approved claims there are paid in AskMiraa's payroll
-run like AskMiraa's own claims are. One row per claim is the double-pay guard:
-a claim reference is unique per workspace, written when the run that pays it is
-approved, so no second run can pay it again. `marked_at` is when Expense Genie
+With Expense Genie linked, approved claims there are paid in AskMiraa's
+reimbursement run like AskMiraa's own claims are (until December 2026 they were
+paid with salary, in the payroll run: `run_id`). One row per claim is the
+double-pay guard: a claim reference is unique per workspace, written when the
+run that pays it is approved, so no second run can pay it again. `marked_at` is when Expense Genie
 recorded the payment on its side; until then the scheduler keeps telling it.
 """
 
@@ -13,7 +14,15 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -24,6 +33,12 @@ class LinkedClaimPayment(Base, UUIDMixin, TenantMixin, TimestampMixin):
     __tablename__ = "linked_claim_payments"
     __table_args__ = (
         UniqueConstraint("tenant_id", "product", "reference", name="uq_linked_claim_payment"),
+        # Paid by exactly one run: a payroll run (before December 2026) or a
+        # reimbursement run.
+        CheckConstraint(
+            "num_nonnulls(run_id, reimbursement_run_id) = 1",
+            name="ck_linked_claim_payments_one_run",
+        ),
     )
 
     #: The linked product the claim lives in ("expense": Expense Genie).
@@ -33,10 +48,20 @@ class LinkedClaimPayment(Base, UUIDMixin, TenantMixin, TimestampMixin):
     employee_id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("employees.id", ondelete="RESTRICT"), nullable=False
     )
-    run_id: Mapped[uuid.UUID] = mapped_column(
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True),
         ForeignKey("payroll_runs.id", ondelete="RESTRICT"),
-        nullable=False,
+        nullable=True,
+        index=True,
+    )
+    reimbursement_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey(
+            "reimbursement_runs.id",
+            ondelete="RESTRICT",
+            name="fk_linked_claim_payments_reimbursement_run_id",
+        ),
+        nullable=True,
         index=True,
     )
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)

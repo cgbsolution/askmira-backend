@@ -122,8 +122,9 @@ class ExpenseClaimStatusEnum(str, enum.Enum):
     SUBMITTED = "submitted"
     APPROVED = "approved"
     REJECTED = "rejected"
-    #: Paid — in a payroll run (`reimbursed_in_run_id`), or out of a travel
-    #: advance it was settled against (`advance_settlement_id`).
+    #: Paid — in a reimbursement run (`reimbursed_in_reimbursement_run_id`), in a
+    #: payroll run from when claims were paid with salary (`reimbursed_in_run_id`),
+    #: or out of a travel advance it was settled against (`advance_settlement_id`).
     REIMBURSED = "reimbursed"
     CANCELLED = "cancelled"
 
@@ -504,8 +505,9 @@ class AdvanceSettlement(Base, UUIDMixin, TenantMixin, TimestampMixin):
     #: Null until payroll has picked it up, which is what makes an unrecovered
     #: balance visible instead of assumed.
     payroll_recovery_ref: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    #: The same for a balance owed *to* the employee: paid in the next payroll
-    #: run, and null until a run approved that payment.
+    #: The same for a balance owed *to* the employee: paid in the next
+    #: reimbursement run ("reimbursement_run:<id>"; "payroll_run:<id>" from when
+    #: it was paid with salary), and null until a run approved that payment.
     payroll_refund_ref: Mapped[str | None] = mapped_column(String(120), nullable=True)
     settled_on: Mapped[date] = mapped_column(Date, nullable=False)
     settled_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -646,6 +648,17 @@ class ExpenseClaim(Base, UUIDMixin, TenantMixin, TimestampMixin):
     #: never at compute, so a claim is paid by exactly one approved run.
     reimbursed_in_run_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("payroll_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    #: The reimbursement run that paid it (claims are no longer paid with salary).
+    #: Set when that run is approved, with the status REIMBURSED.
+    reimbursed_in_reimbursement_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey(
+            "reimbursement_runs.id",
+            ondelete="RESTRICT",
+            name="fk_expense_claims_reimbursed_in_reimbursement_run_id",
+        ),
+        nullable=True,
     )
     reimbursed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     #: The travel-advance settlement this claim was offset against. A claim

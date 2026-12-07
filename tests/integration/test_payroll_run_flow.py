@@ -551,10 +551,11 @@ async def test_variances_must_each_be_acknowledged_and_inputs_paid_once(
         select(Payslip).where(Payslip.run_id == may.id, Payslip.employee_id == org["ravi_emp"].id)
     )
     codes = {line["code"]: line for line in ravi_slip.input_lines}
-    assert codes["REIMB_FUEL"]["amount"] == "2500.00"
+    # The claim is paid in the reimbursement run, never with salary.
+    assert "REIMB_FUEL" not in codes
     assert codes["LOAN_EMI"]["amount"] == "1000.00"
-    # 98,200 before TDS; TDS 10,000; +2,500 reimbursement; -1,000 EMI.
-    assert Decimal(str(ravi_slip.net_pay)) == Decimal("89700.00")
+    # 98,200 before TDS; TDS 10,000; -1,000 EMI.
+    assert Decimal(str(ravi_slip.net_pay)) == Decimal("87200.00")
     assert Decimal(str(ravi_slip.gross_earnings)) == Decimal("100000.00")
     # Nothing is consumed at compute.
     await session.refresh(claim)
@@ -571,11 +572,11 @@ async def test_variances_must_each_be_acknowledged_and_inputs_paid_once(
     assert acknowledged.variance_flags[0]["acknowledged"] is True
     assert acknowledged.variance_flags[0]["note"] == "Promotion effective May"
 
-    # Somebody else paid the claim between compute and approval: refuse, and
+    # Somebody closed the loan between compute and approval: refuse, and
     # leave everything else unmarked. The refusal rolls back, which expires every
     # loaded object, so the loan id is read before it rather than lazily after.
     loan_id = loan.id
-    claim.paid_in_run_id = april.id
+    loan.status = LoanStatus.CLOSED
     await session.commit()
     with pytest.raises(HTTPException) as exc:
         await run_service.approve_run(session, org["checker"], may.id)
@@ -602,7 +603,7 @@ async def test_variances_must_each_be_acknowledged_and_inputs_paid_once(
         await session.refresh(loaded)
 
     # Put it back, recompute, re-acknowledge, approve: consumed exactly once.
-    claim.paid_in_run_id = None
+    loan.status = LoanStatus.ACTIVE
     await session.commit()
     await run_service.compute_run(session, org["maker"], may.id)
     await run_service.acknowledge_variance(
@@ -613,7 +614,7 @@ async def test_variances_must_each_be_acknowledged_and_inputs_paid_once(
 
     await session.refresh(claim)
     await session.refresh(loan)
-    assert claim.paid_in_run_id == may.id
+    assert claim.paid_in_run_id is None, "payroll never pays a claim"
     repayment = await session.scalar(
         select(LoanRepayment).where(LoanRepayment.loan_account_id == loan.id)
     )

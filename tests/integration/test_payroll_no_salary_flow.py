@@ -272,7 +272,8 @@ async def test_two_off_cycle_runs_cannot_both_pay_the_month(
 async def test_a_whole_month_off_cycle_pays_every_source_the_regular_run_held(
     session: AsyncSession, org, consultant
 ) -> None:
-    """A reimbursement and a loan EMI wait for the run that pays them, then ride it."""
+    """A loan EMI waits for the run that pays it, then rides it. A claim never
+    does: it is paid in the reimbursement run, apart from salary."""
     tenant_id = org["tenant"].id
     session.add(
         ReimbursementComponent(
@@ -319,7 +320,7 @@ async def test_a_whole_month_off_cycle_pays_every_source_the_regular_run_held(
     )
     # The regular run did not pay them, so it does not count their items as included.
     sources = {n["key"]: n for n in regular.input_notices if n.get("kind") == "source"}
-    assert sources["reimbursements"]["item_count"] == 0
+    assert "reimbursements" not in sources, "payroll runs no longer collect claims"
     assert sources["loan_emi"]["item_count"] == 0
     assert (await session.get(ReimbursementClaim, claim_id)).paid_in_run_id is None
 
@@ -333,11 +334,13 @@ async def test_a_whole_month_off_cycle_pays_every_source_the_regular_run_held(
     assert whole.startswith("CNST14 is paid the whole of September 2026 by this run")
     slip = await session.scalar(select(Payslip).where(Payslip.run_id == off_cycle.id))
     codes = {line["code"]: line for line in slip.input_lines}
-    assert codes["REIMB_FUEL"]["amount"] == "2500.00"
+    assert "REIMB_FUEL" not in codes
     assert codes["LOAN_EMI"]["amount"] == "1000.00"
 
     await run_service.approve_run(session, org["checker"], off_cycle.id)
-    assert (await session.get(ReimbursementClaim, claim_id)).paid_in_run_id == off_cycle.id
+    claim = await session.get(ReimbursementClaim, claim_id)
+    await session.refresh(claim)
+    assert claim.paid_in_run_id is None and claim.paid_in_reimbursement_run_id is None
     repayment = await session.scalar(
         select(LoanRepayment).where(LoanRepayment.loan_account_id == loan_id)
     )

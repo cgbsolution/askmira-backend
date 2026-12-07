@@ -17,7 +17,7 @@ Every row adds up exactly as the payslip does:
     earned CTC   = monthly CTC x paid days / working days
 
 "Other earnings" and "Other deductions" are what other modules put on the
-payslip (claims, overtime, adjustments, loan recoveries); the second sheet
+payslip (overtime, adjustments, arrears, loan recoveries); the second sheet
 lists each of them. Identifiers (PAN, Aadhaar, the bank account) are shown in
 full, as HR needs them; the salary account is the person's primary one, and an
 account that cannot be decrypted says so rather than failing the file. Taking a
@@ -434,7 +434,7 @@ async def register_xlsx(
     columns += [("Earnings", "Gross earnings", "money")]
     columns += [("Deductions", name, "money") for _, name in _STATUTORY_DEDUCTIONS]
     columns += [("Deductions", name, "money") for _, name in structure_deductions]
-    # Net pay is the salary alone. What other modules paid (claims, adjustments,
+    # Net pay is the salary alone. What other modules paid (overtime, adjustments,
     # arrears) follows it, and Total paid is the payslip's net: the bank transfer.
     columns += [
         ("Deductions", "Other deductions", "money"),
@@ -574,9 +574,10 @@ async def register_xlsx(
         "bank transfer: net-salary differences, adjustments and rounding. Their sums are "
         "the Other earnings and Other deductions columns on the register."
         if imported
-        else "What other modules put on the payslips: claims, overtime, adjustments, bonus, "
+        else "What other modules put on the payslips: overtime, adjustments, arrears, bonus, "
         "loan and advance recoveries. Their sums are the Other earnings and Other "
-        "deductions columns on the register."
+        "deductions columns on the register. Claims are not here: they are paid in the "
+        "month's reimbursement run."
     )
     headings = ["Employee code", "Employee name", "Item", "Type", "Amount", "Note"]
     for index, heading in enumerate(headings, start=1):

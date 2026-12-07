@@ -1024,12 +1024,14 @@ async def test_another_tenants_advances_do_not_block_this_ones_employee(
 
 async def test_the_posture_says_how_payroll_pays_and_recovers():
     """The posture states what actually happens to the money: approved claims
-    are paid in the next payroll run, and an under-spent advance is recovered
-    there. It must not claim otherwise in either direction."""
+    are paid in the next reimbursement run, apart from salary, and an
+    under-spent advance is recovered in payroll. It must not claim otherwise in
+    either direction."""
     posture = expenses.expense_posture()
     enforced = " ".join(posture["enforced"]).lower()
     not_built = " ".join(posture["not_built"]).lower()
-    assert "paid at cost, untaxed, in the next regular payroll run" in enforced
+    assert "paid at cost, untaxed, in the next reimbursement run (apart from salary)" in enforced
+    assert "regular payroll run" not in enforced
     assert "under-spent advance is recovered in payroll" in enforced
     assert "nothing in payroll picks up" not in not_built
     assert "no receipt ocr" in not_built

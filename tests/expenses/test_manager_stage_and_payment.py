@@ -15,6 +15,7 @@ from app.models.expenses import (
     ExpenseReportStatusEnum,
 )
 from app.models.payroll import PayrollRun, PayrollRunStatus
+from app.models.reimbursement_run import ReimbursementRun
 from app.schemas.expenses import ClaimIn
 from app.services.expenses.reads import payment_note
 from app.services.expenses.service import derive_report_status, first_stage
@@ -63,18 +64,41 @@ def test_paid_is_said_only_of_a_run_that_was_paid() -> None:
     assert pending.startswith("Included in the approved October 2026 payroll")
 
 
+def _reimbursement_run(status: str) -> ReimbursementRun:
+    return ReimbursementRun(id=uuid.uuid4(), period_year=2026, period_month=12, status=status)
+
+
+def test_a_claim_paid_by_a_reimbursement_run_names_that_run_not_payroll() -> None:
+    run = _reimbursement_run("paid")
+    period, status, note = payment_note(
+        _claim(S.REIMBURSED, reimbursed_in_reimbursement_run_id=run.id), run
+    )
+    assert period == "December 2026" and status == "paid"
+    assert note == "Paid in the December 2026 reimbursement run."
+    assert "payroll" not in note
+
+    approved = _reimbursement_run("approved")
+    _, status, pending = payment_note(
+        _claim(S.REIMBURSED, reimbursed_in_reimbursement_run_id=approved.id), approved
+    )
+    assert status == "approved"
+    assert pending.startswith("Included in the approved December 2026 reimbursement run")
+
+
 def test_an_advance_covered_claim_says_so() -> None:
     settled = uuid.uuid4()
     _, _, note = payment_note(_claim(S.REIMBURSED, advance_settlement_id=settled), None)
     assert "travel advance" in note
     _, _, balance = payment_note(_claim(S.APPROVED, advance_settlement_id=settled), None)
-    assert "balance due to you is paid in your next payroll" in balance
+    assert "balance due to you is paid in the next reimbursement run" in balance
     _, _, waiting = payment_note(_claim(S.APPROVED), None, open_advance=True)
     assert "settled against your travel advance" in waiting
 
 
-def test_an_approved_claim_is_paid_in_the_next_payroll() -> None:
-    assert payment_note(_claim(S.APPROVED), None)[2] == "Approved. It is paid in your next payroll."
+def test_an_approved_claim_is_paid_in_the_next_reimbursement_run() -> None:
+    assert payment_note(_claim(S.APPROVED), None)[2] == (
+        "Approved. It is paid in the next reimbursement run."
+    )
     assert "line manager" in payment_note(_claim(S.PENDING_MANAGER), None)[2]
     assert "finance" in payment_note(_claim(S.SUBMITTED), None)[2]
     assert payment_note(_claim(S.DRAFT), None) == (None, None, None)

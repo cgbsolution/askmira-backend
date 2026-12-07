@@ -41,7 +41,7 @@ class PayrollRunCreate(BaseModel):
 class PayrollSettingsRead(BaseModel):
     """The workspace's payroll choices (`services/payroll/payroll_settings.py`)."""
 
-    #: Approved Expense Genie claims are paid on the payslip, with salary.
+    #: Approved Expense Genie claims are paid in AskMiraa's reimbursement run.
     pay_expense_genie_claims: bool = True
 
 

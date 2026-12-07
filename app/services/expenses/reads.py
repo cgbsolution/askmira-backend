@@ -41,6 +41,7 @@ from app.models.expenses import (
 )
 from app.models.org import Location
 from app.models.payroll import PayrollRun, PayrollRunStatus
+from app.models.reimbursement_run import ReimbursementRun, ReimbursementRunStatus
 from app.models.user import User
 from app.schemas.expenses import (
     AdvanceRead,
@@ -87,23 +88,45 @@ class PaymentContext:
     """What a claim's reader needs to say where its money is."""
 
     runs: dict[uuid.UUID, PayrollRun] = field(default_factory=dict)
+    reimbursement_runs: dict[uuid.UUID, ReimbursementRun] = field(default_factory=dict)
     names: dict[uuid.UUID, str] = field(default_factory=dict)
     open_advance_trips: set[uuid.UUID] = field(default_factory=set)
 
 
 def payment_note(
-    claim: ExpenseClaim, run: PayrollRun | None, *, open_advance: bool = False
+    claim: ExpenseClaim,
+    run: PayrollRun | ReimbursementRun | None,
+    *,
+    open_advance: bool = False,
 ) -> tuple[str | None, str | None, str | None]:
-    """(payroll month, run status, one sentence) for a claim. Pure.
+    """(month, run status, one sentence) for a claim. Pure.
 
     "Paid" is said only of a run that was marked paid: an approved run has
-    committed the money but not yet sent it.
+    committed the money but not yet sent it. A claim is paid by a reimbursement
+    run, or — before December 2026, when claims were paid with salary — by a
+    payroll run.
     """
     period = (
         f"{calendar.month_name[run.period_month]} {run.period_year}" if run is not None else None
     )
-    run_status = run.status.value if run is not None else None
     status_ = claim.status
+    if isinstance(run, ReimbursementRun):
+        run_status = run.status
+        if status_ is ExpenseClaimStatusEnum.REIMBURSED:
+            balance = (
+                " (the balance after your travel advance)"
+                if claim.advance_settlement_id is not None
+                else ""
+            )
+            if run.status == ReimbursementRunStatus.PAID.value:
+                return period, run_status, f"Paid in the {period} reimbursement run{balance}."
+            return (
+                period,
+                run_status,
+                f"Included in the approved {period} reimbursement run{balance}; it reaches you "
+                "when that run is paid.",
+            )
+    run_status = run.status.value if isinstance(run, PayrollRun) else None
     if status_ is ExpenseClaimStatusEnum.REIMBURSED:
         via_advance = claim.advance_settlement_id is not None
         if run is not None:
@@ -124,8 +147,8 @@ def payment_note(
             return (
                 None,
                 None,
-                "Settled against your travel advance; the balance due to you is paid in your "
-                "next payroll.",
+                "Settled against your travel advance; the balance due to you is paid in the "
+                "next reimbursement run.",
             )
         if open_advance:
             return (
@@ -133,7 +156,7 @@ def payment_note(
                 None,
                 "Approved. It is settled against your travel advance for this trip.",
             )
-        return None, None, "Approved. It is paid in your next payroll."
+        return None, None, "Approved. It is paid in the next reimbursement run."
     if status_ is ExpenseClaimStatusEnum.PENDING_MANAGER:
         chain = claim.approval_chain or []
         waiting = next((step for step in chain if step.get("status") == "pending"), None)
@@ -156,6 +179,24 @@ async def payment_context(
     session: AsyncSession, user: User, claims: list[ExpenseClaim]
 ) -> PaymentContext:
     context = PaymentContext()
+    reimbursement_run_ids = {
+        c.reimbursed_in_reimbursement_run_id for c in claims if c.reimbursed_in_reimbursement_run_id
+    }
+    if reimbursement_run_ids:
+        context.reimbursement_runs = {
+            run.id: run
+            for run in (
+                await session.scalars(
+                    tenant_scoped(
+                        select(ReimbursementRun).where(
+                            ReimbursementRun.id.in_(reimbursement_run_ids)
+                        ),
+                        ReimbursementRun,
+                        user,
+                    )
+                )
+            ).all()
+        }
     run_ids = {c.reimbursed_in_run_id for c in claims if c.reimbursed_in_run_id}
     if run_ids:
         context.runs = {
@@ -209,7 +250,13 @@ def claim_read(
     claim: ExpenseClaim, employee: Employee | None, context: PaymentContext | None = None
 ) -> ClaimRead:
     context = context or PaymentContext()
-    run = context.runs.get(claim.reimbursed_in_run_id) if claim.reimbursed_in_run_id else None
+    run: PayrollRun | ReimbursementRun | None = (
+        context.reimbursement_runs.get(claim.reimbursed_in_reimbursement_run_id)
+        if claim.reimbursed_in_reimbursement_run_id
+        else context.runs.get(claim.reimbursed_in_run_id)
+        if claim.reimbursed_in_run_id
+        else None
+    )
     period, run_status, note = payment_note(
         claim, run, open_advance=claim.travel_request_id in context.open_advance_trips
     )

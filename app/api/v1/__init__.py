@@ -80,6 +80,7 @@ from app.api.v1.routers import (
     products,
     public_workspaces,
     recruiting,
+    reimbursement_runs,
     reports,
     retention,
     rewards,
@@ -115,6 +116,7 @@ api_router.include_router(overtime.router, dependencies=_module("leave"))
 api_router.include_router(attendance.router, dependencies=_module("leave"))
 api_router.include_router(bi.router, dependencies=_module("analytics"))
 api_router.include_router(payslip_batches.router, dependencies=_module("payroll"))
+api_router.include_router(reimbursement_runs.router, dependencies=_module("payroll"))
 api_router.include_router(payroll.router, dependencies=_module("payroll"))
 api_router.include_router(payroll_adjustments.router, dependencies=_module("payroll"))
 api_router.include_router(payroll_history.router, dependencies=_module("payroll"))

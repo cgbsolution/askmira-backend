@@ -37,6 +37,7 @@ from app.schemas.payroll_run import RuleSetCreate, RuleSetRead
 from app.services import audit
 from app.services.payroll.engine import (
     ESI_WAGE_BASES,
+    PF_CHARGES_KEY,
     PRORATION_ROUNDINGS,
     PRORATION_RULE_TYPE,
 )
@@ -79,7 +80,8 @@ REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
 #: engine cannot read as one is refused here rather than failing mid-run.
 _NUMBER_KEYS: dict[str, tuple[str, ...]] = {
     # statutory_wage_ceiling: the floor a pro-rated ceiling never goes below.
-    "pf": (*REQUIRED_KEYS["pf"], "statutory_wage_ceiling"),
+    # employer_charges_rate: the admin + EDLI charges on top of employer PF.
+    "pf": (*REQUIRED_KEYS["pf"], "statutory_wage_ceiling", PF_CHARGES_KEY),
     "esi": REQUIRED_KEYS["esi"],
     "tds": ("cess_percent",),
     "tds_non_salary": ("no_pan_rate",),
@@ -96,6 +98,7 @@ _PERCENT_KEYS = frozenset(
     {
         "employee_rate",
         "employer_rate",
+        PF_CHARGES_KEY,
         "eps_rate",
         "cess_percent",
         "no_pan_rate",

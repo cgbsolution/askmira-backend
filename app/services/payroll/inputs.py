@@ -4,11 +4,16 @@
 PAID ONCE, AND TRACEABLE TO WHERE IT CAME FROM
 ═══════════════════════════════════════════════════════════════════════════════
 
-Loan EMIs, salary reimbursements, approved expense claims, leave encashment,
-statutory bonus, arrears, reward perquisites, referral bonuses and travel-advance
-recoveries and balances are each owned by another module. Payroll does not
-re-decide any of them: it reads their tables, and each provider turns what is
-due into lines on a payslip.
+Loan EMIs, leave encashment, statutory bonus, arrears, reward perquisites,
+referral bonuses, adjustments, overtime and travel-advance recoveries are each
+owned by another module. Payroll does not re-decide any of them: it reads their
+tables, and each provider turns what is due into lines on a payslip.
+
+Claims are not here. Salary reimbursements, expense claims, Expense Genie claims
+and travel-advance balances due to the employee are paid in a reimbursement run
+of their own, never with salary (`reimbursement_sources.py`). A payroll run
+computed before that change still carries their lines; its approval refuses
+them and asks for a recompute.
 
 Two phases, deliberately separate:
 
@@ -35,36 +40,24 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, ClassVar
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.deps import tenant_filter, tenant_scoped
+from app.core.deps import tenant_scoped
 from app.models.arrears import ArrearBatch, ArrearLine, ArrearStatus
 from app.models.attendance import AttendanceDay, AttendanceStatus, Shift
-from app.models.employee import Employee
 from app.models.exit_benefits import EncashmentRequest, EncashmentStatus
-from app.models.expenses import (
-    AdvanceSettlement,
-    AdvanceStatusEnum,
-    ExpenseClaim,
-    ExpenseClaimStatusEnum,
-    SettlementOutcomeEnum,
-    TravelAdvance,
-)
-from app.models.linked_claims import LinkedClaimPayment
+from app.models.expenses import AdvanceSettlement, SettlementOutcomeEnum, TravelAdvance
 from app.models.loans import (
-    ClaimStatus,
     InterestType,
     LoanAccount,
     LoanRepayment,
     LoanScheme,
     LoanStatus,
-    ReimbursementClaim,
-    ReimbursementComponent,
 )
 from app.models.payroll import BonusComputation, BonusStatus, PayrollRun
 from app.models.payroll_inputs import (
@@ -79,24 +72,20 @@ from app.models.payroll_inputs import (
 )
 from app.models.recruiting import PayoutStatusEnum, Referral, ReferralPayout
 from app.models.rewards import RewardEvent
-from app.models.tenant import Tenant
 from app.models.user import User
-from app.services.loans import flexi
-from app.services.loans.reimbursements import ReimbursementError, accepted_for_payment
-from app.services.payroll import payroll_settings
 from app.services.payroll.engine import InputKind, InputLine, LoanRecoveryInput
 
 __all__ = [
+    "PAID_IN_REIMBURSEMENT_RUNS",
     "PROVIDERS",
     "PROVIDER_KEYS",
     "CollectedInputs",
     "InputConsumedElsewhereError",
+    "ProviderOutput",
     "ProviderReport",
     "RunScope",
-    "advance_refund_line",
     "collect_inputs",
     "consume_inputs",
-    "expense_claim_line",
     "merge_collected",
 ]
 
@@ -405,132 +394,6 @@ class LoanEmiProvider(InputProvider):
             interest += min(portion, _d(instalment.get("interest")))
             remaining -= portion
         return min(interest, amount)
-
-
-# ── Salary reimbursements ───────────────────────────────────────────────────
-
-
-class ReimbursementProvider(InputProvider):
-    """Verified reimbursement-component claims, paid exempt up to the entitlement.
-
-    Salary reimbursements only. An expense claim is business expenditure, paid
-    at cost by `ExpenseClaimProvider` and never against an entitlement here.
-    """
-
-    key = "reimbursements"
-    label = "Salary reimbursements"
-    source_type = "reimbursement_claim"
-
-    async def collect(self, session: AsyncSession, user: User, scope: RunScope) -> ProviderOutput:
-        output = ProviderOutput()
-        if not scope.employee_ids:
-            return output
-
-        claims = (
-            await session.scalars(
-                tenant_scoped(
-                    select(ReimbursementClaim)
-                    .where(
-                        ReimbursementClaim.employee_id.in_(scope.employee_ids),
-                        ReimbursementClaim.status.in_([ClaimStatus.VERIFIED, ClaimStatus.PARTIAL]),
-                        ReimbursementClaim.paid_in_run_id.is_(None),
-                        ReimbursementClaim.settled_in_settlement_id.is_(None),
-                        ReimbursementClaim.accepted_amount > 0,
-                    )
-                    .order_by(ReimbursementClaim.created_at),
-                    ReimbursementClaim,
-                    user,
-                )
-            )
-        ).all()
-        if not claims:
-            return output
-
-        components = {
-            row.code: row
-            for row in (
-                await session.scalars(
-                    tenant_scoped(select(ReimbursementComponent), ReimbursementComponent, user)
-                )
-            ).all()
-        }
-
-        paid_rows = (
-            await session.scalars(
-                tenant_scoped(
-                    select(ReimbursementClaim).where(
-                        ReimbursementClaim.employee_id.in_({c.employee_id for c in claims}),
-                        or_(
-                            ReimbursementClaim.paid_in_run_id.is_not(None),
-                            ReimbursementClaim.settled_in_settlement_id.is_not(None),
-                        ),
-                    ),
-                    ReimbursementClaim,
-                    user,
-                )
-            )
-        ).all()
-        used: dict[tuple[uuid.UUID, str, str], Decimal] = defaultdict(lambda: ZERO)
-        for row in paid_rows:
-            used[(row.employee_id, row.component_code, row.financial_year)] += _d(
-                row.accepted_amount
-            )
-
-        for claim in claims:
-            component = components.get(claim.component_code)
-            if component is None:
-                output.notices.append(
-                    f"Reimbursement claim {claim.id} is for component "
-                    f"'{claim.component_code}', which does not exist; it is not paid."
-                )
-                continue
-            key = (claim.employee_id, claim.component_code, claim.financial_year)
-            entitlement = await flexi.entitlement_for(
-                session, user, claim.employee_id, claim.financial_year, component
-            )
-            remaining = max(ZERO, entitlement - used[key])
-            try:
-                payable, why = accepted_for_payment(
-                    claim_amount=_d(claim.amount),
-                    accepted_amount=_d(claim.accepted_amount),
-                    remaining_entitlement=remaining,
-                    status=claim.status.value,
-                )
-            except ReimbursementError as exc:
-                output.notices.append(f"Reimbursement claim {claim.id}: {exc}")
-                continue
-            if payable <= ZERO:
-                output.notices.append(f"Reimbursement claim {claim.id}: nothing is payable — {why}")
-                continue
-            used[key] += payable
-            output.lines[claim.employee_id].append(
-                InputLine(
-                    provider=self.key,
-                    code=f"REIMB_{claim.component_code}"[:32],
-                    name=component.name,
-                    kind=InputKind.REIMBURSEMENT,
-                    amount=payable,
-                    basis=why,
-                    source={"type": self.source_type, "id": str(claim.id)},
-                )
-            )
-        return output
-
-    async def consume(
-        self, session: AsyncSession, user: User, run: PayrollRun, line: dict[str, Any]
-    ) -> None:
-        claim = await session.scalar(
-            tenant_scoped(
-                select(ReimbursementClaim).where(
-                    ReimbursementClaim.id == uuid.UUID(line["source"]["id"])
-                ),
-                ReimbursementClaim,
-                user,
-            )
-        )
-        if claim is None or claim.paid_in_run_id not in (None, run.id):
-            raise _conflict("A reimbursement claim on this run")
-        claim.paid_in_run_id = run.id
 
 
 # ── Leave encashment ────────────────────────────────────────────────────────
@@ -1174,418 +1037,6 @@ class AdvanceRecoveryProvider(InputProvider):
         settlement.payroll_recovery_ref = _reference(run)
 
 
-# ── Expense reimbursements ──────────────────────────────────────────────────
-
-
-def expense_claim_line(
-    *,
-    claim_id: uuid.UUID,
-    category_key: str,
-    amount: Decimal,
-    incurred_on: date,
-    original_amount: Decimal | None = None,
-    original_currency: str = "INR",
-) -> InputLine:
-    """One approved expense claim as a payslip line: paid at cost, never taxed.
-
-    Business expenditure reimbursed at what it cost is not income, so the line
-    carries no taxable amount — unlike a salary reimbursement component, which
-    is exempt only against a bill and up to an entitlement.
-    """
-    if not isinstance(amount, Decimal):
-        raise TypeError("An expense reimbursement must be a Decimal, not a float")
-    label = category_key.replace("_", " ").strip().capitalize() or "Expense"
-    spent = (
-        f" ({original_currency} {original_amount} converted)"
-        if original_amount is not None and original_currency.upper() != "INR"
-        else ""
-    )
-    return InputLine(
-        provider=ExpenseClaimProvider.key,
-        code="EXPENSE_REIMB",
-        name=f"Expense reimbursement: {label}",
-        kind=InputKind.REIMBURSEMENT,
-        amount=amount,
-        taxable_amount=ZERO,
-        basis=(
-            f"Approved {label.lower()} claim of {amount}{spent}, incurred "
-            f"{incurred_on:%d %b %Y}. Business expenditure paid at cost; not taxable."
-        ),
-        source={"type": ExpenseClaimProvider.source_type, "id": str(claim_id)},
-    )
-
-
-def advance_refund_line(
-    *,
-    settlement_id: uuid.UUID,
-    refund_amount: Decimal,
-    advance_amount: Decimal,
-    claims_total: Decimal,
-    settled_on: date,
-) -> InputLine:
-    """A trip that cost more than its advance: the balance owed to the employee."""
-    if not isinstance(refund_amount, Decimal):
-        raise TypeError("An advance refund must be a Decimal, not a float")
-    return InputLine(
-        provider=AdvanceRefundProvider.key,
-        code="ADVANCE_REFUND",
-        name="Travel advance: balance due to you",
-        kind=InputKind.REIMBURSEMENT,
-        amount=refund_amount,
-        taxable_amount=ZERO,
-        basis=(
-            f"Approved trip claims of {claims_total} exceeded the {advance_amount} advance; "
-            f"settled on {settled_on:%d %b %Y}. Not taxable."
-        ),
-        source={"type": AdvanceRefundProvider.source_type, "id": str(settlement_id)},
-    )
-
-
-class ExpenseClaimProvider(InputProvider):
-    """Approved expense claims not yet paid, reimbursed at cost in the next run.
-
-    A claim on a trip whose travel advance is still open waits: the advance
-    already put money in the employee's hands for that trip, and settling it
-    decides what is still owed (see `AdvanceRefundProvider`). Paying the claim
-    here as well would pay the trip twice.
-    """
-
-    key = "expense_claims"
-    label = "Expense reimbursements"
-    source_type = "expense_claim"
-
-    async def collect(self, session: AsyncSession, user: User, scope: RunScope) -> ProviderOutput:
-        output = ProviderOutput()
-        if not scope.employee_ids:
-            return output
-        claims = (
-            await session.scalars(
-                tenant_scoped(
-                    select(ExpenseClaim)
-                    .where(
-                        ExpenseClaim.employee_id.in_(scope.employee_ids),
-                        ExpenseClaim.status == ExpenseClaimStatusEnum.APPROVED,
-                        ExpenseClaim.reimbursed_in_run_id.is_(None),
-                        ExpenseClaim.advance_settlement_id.is_(None),
-                        ExpenseClaim.settled_in_settlement_id.is_(None),
-                        ExpenseClaim.amount > 0,
-                    )
-                    .order_by(ExpenseClaim.incurred_on, ExpenseClaim.created_at),
-                    ExpenseClaim,
-                    user,
-                )
-            )
-        ).all()
-        if not claims:
-            return output
-
-        trip_ids = {claim.travel_request_id for claim in claims if claim.travel_request_id}
-        open_trips: set[uuid.UUID] = set()
-        if trip_ids:
-            open_trips = set(
-                (
-                    await session.scalars(
-                        tenant_scoped(
-                            select(TravelAdvance.travel_request_id).where(
-                                TravelAdvance.travel_request_id.in_(trip_ids),
-                                TravelAdvance.status == AdvanceStatusEnum.ISSUED,
-                            ),
-                            TravelAdvance,
-                            user,
-                        )
-                    )
-                ).all()
-            )
-
-        waiting = 0
-        for claim in claims:
-            if claim.travel_request_id in open_trips:
-                waiting += 1
-                continue
-            output.lines[claim.employee_id].append(
-                expense_claim_line(
-                    claim_id=claim.id,
-                    category_key=claim.category_key,
-                    amount=_d(claim.amount),
-                    incurred_on=claim.incurred_on,
-                    original_amount=_d(claim.original_amount),
-                    original_currency=claim.original_currency or "INR",
-                )
-            )
-        if waiting:
-            output.notices.append(
-                f"{waiting} approved claim(s) are on trips whose travel advance is not settled "
-                "yet. They are paid through the advance settlement, not directly, so the trip "
-                "is not paid twice."
-            )
-        return output
-
-    async def consume(
-        self, session: AsyncSession, user: User, run: PayrollRun, line: dict[str, Any]
-    ) -> None:
-        claim = await session.scalar(
-            tenant_scoped(
-                select(ExpenseClaim).where(ExpenseClaim.id == uuid.UUID(line["source"]["id"])),
-                ExpenseClaim,
-                user,
-            )
-        )
-        if (
-            claim is None
-            or claim.status is not ExpenseClaimStatusEnum.APPROVED
-            or claim.reimbursed_in_run_id not in (None, run.id)
-            or claim.advance_settlement_id is not None
-        ):
-            raise _conflict("An expense claim on this run")
-        claim.status = ExpenseClaimStatusEnum.REIMBURSED
-        claim.reimbursed_in_run_id = run.id
-        claim.reimbursed_at = datetime.now(UTC)
-
-
-# ── Expense Genie claims (with Expense Genie linked) ────────────────────────
-#
-# Approved, unpaid claims there are paid with salary like AskMiraa's own claims;
-# the approval records each one (LinkedClaimPayment) so no run pays it twice, and
-# linked_expenses.hand_back tells Expense Genie.
-
-_GENIE = "expense"
-_GENIE_ZERO = Decimal("0.00")
-_GENIE_BRAND = "Expense Genie"
-
-
-def _rupees(value: Any) -> Decimal | None:
-    try:
-        amount = Decimal(str(value)).quantize(Decimal("0.01"))
-    except (InvalidOperation, ValueError):
-        return None
-    return amount if amount > 0 else None
-
-
-async def _linked(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
-    tenant = await session.get(Tenant, tenant_id)
-    return bool(tenant and (tenant.linked_products or {}).get(_GENIE))
-
-
-class ExpenseGenieClaimProvider(InputProvider):
-    """Approved, unpaid Expense Genie claims of the people in this run."""
-
-    key = "expense_genie_claims"
-    label = f"{_GENIE_BRAND} claims"
-    source_type = "expense_genie_claim"
-
-    async def collect(self, session: AsyncSession, user: User, scope: RunScope) -> ProviderOutput:
-        from app.services.products import data as products
-
-        output = ProviderOutput()
-        if not scope.employee_ids or not await _linked(session, user.tenant_id):
-            return output
-        if not await payroll_settings.pays_expense_genie_claims(session, user.tenant_id):
-            output.not_asked = (
-                "switched_off",
-                f"Not paid with salary: switched off in Payroll setup. Finance pays approved "
-                f"{_GENIE_BRAND} claims there.",
-            )
-            return output
-        try:
-            answer = await products.ask(session, user, _GENIE, "payable", {"scope": "company"})
-        except products.ProductUnavailableError as exc:
-            output.notices.append(
-                f"{_GENIE_BRAND} could not be asked for approved claims, so none are in "
-                f"this run: {exc}"
-            )
-            return output
-
-        people = (
-            await session.execute(
-                tenant_scoped(
-                    select(Employee.id, Employee.work_email).where(
-                        Employee.id.in_(scope.employee_ids)
-                    ),
-                    Employee,
-                    user,
-                )
-            )
-        ).all()
-        by_email = {str(email).lower(): emp for emp, email in people if email}
-        logins = (
-            await session.execute(
-                select(User.employee_id, User.email).where(
-                    tenant_filter(User, user.tenant_id), User.employee_id.in_(scope.employee_ids)
-                )
-            )
-        ).all()
-        for emp, email in logins:
-            if email:
-                by_email.setdefault(str(email).lower(), emp)
-
-        paid = set(
-            (
-                await session.scalars(
-                    tenant_scoped(
-                        select(LinkedClaimPayment.reference).where(
-                            LinkedClaimPayment.product == _GENIE
-                        ),
-                        LinkedClaimPayment,
-                        user,
-                    )
-                )
-            ).all()
-        )
-        foreign = 0
-        for claim in answer.get("claims") or []:
-            if not isinstance(claim, dict):
-                continue
-            reference = str(claim.get("reference") or "")[:128]
-            employee_id = by_email.get(str(claim.get("submitter_email") or "").lower())
-            amount = _rupees(claim.get("amount"))
-            if not reference or reference in paid or employee_id is None or amount is None:
-                continue
-            if str(claim.get("currency") or "INR").upper() != "INR":
-                foreign += 1
-                continue
-            category = str(claim.get("category") or "Expense").strip()[:60] or "Expense"
-            title = str(claim.get("title") or "").strip()[:120]
-            output.lines[employee_id].append(
-                InputLine(
-                    provider=self.key,
-                    code="EXPENSE_GENIE",
-                    name=f"Expense reimbursement: {category}",
-                    kind=InputKind.REIMBURSEMENT,
-                    amount=amount,
-                    taxable_amount=_GENIE_ZERO,
-                    basis=(
-                        f"{_GENIE_BRAND} claim {reference}"
-                        + (f" ({title})" if title else "")
-                        + f", approved there, of {amount}. Business expenditure paid at cost; "
-                        "not taxable."
-                    ),
-                    source={
-                        "type": self.source_type,
-                        "id": reference,
-                        "employee_id": str(employee_id),
-                        "amount": str(amount),
-                        "title": title,
-                    },
-                )
-            )
-        if foreign:
-            output.notices.append(
-                f"{foreign} approved {_GENIE_BRAND} claim(s) are in another currency and are "
-                "not paid with salary; settle them in Expense Genie."
-            )
-        return output
-
-    async def consume(
-        self, session: AsyncSession, user: User, run: PayrollRun, line: dict[str, Any]
-    ) -> None:
-        source = line.get("source") or {}
-        reference = str(source.get("id") or "")
-        taken = await session.scalar(
-            tenant_scoped(
-                select(LinkedClaimPayment).where(
-                    LinkedClaimPayment.product == _GENIE,
-                    LinkedClaimPayment.reference == reference,
-                ),
-                LinkedClaimPayment,
-                user,
-            )
-        )
-        if not reference or (taken is not None and taken.run_id != run.id):
-            raise _conflict(f"The {_GENIE_BRAND} claim {reference or '(unnamed)'}")
-        if taken is not None:
-            return
-        session.add(
-            LinkedClaimPayment(
-                tenant_id=user.tenant_id,
-                product=_GENIE,
-                reference=reference,
-                employee_id=uuid.UUID(str(source["employee_id"])),
-                run_id=run.id,
-                amount=Decimal(str(source.get("amount") or line.get("amount") or "0")),
-                title=(str(source.get("title") or "") or None),
-            )
-        )
-
-
-class AdvanceRefundProvider(InputProvider):
-    """A settled trip that cost more than its advance: the balance, paid in the run.
-
-    Consuming it also marks the trip's claims reimbursed: the advance paid the
-    first part of them and this run pays the rest.
-    """
-
-    key = "advance_refunds"
-    label = "Travel advance balances due"
-    source_type = "advance_refund"
-
-    async def collect(self, session: AsyncSession, user: User, scope: RunScope) -> ProviderOutput:
-        output = ProviderOutput()
-        if not scope.employee_ids:
-            return output
-        rows = (
-            await session.execute(
-                tenant_scoped(
-                    select(AdvanceSettlement, TravelAdvance)
-                    .join(TravelAdvance, AdvanceSettlement.advance_id == TravelAdvance.id)
-                    .where(
-                        AdvanceSettlement.outcome == SettlementOutcomeEnum.REFUND_DUE_TO_EMPLOYEE,
-                        AdvanceSettlement.refund_amount > 0,
-                        AdvanceSettlement.payroll_refund_ref.is_(None),
-                        AdvanceSettlement.settled_on <= scope.period_end,
-                        TravelAdvance.employee_id.in_(scope.employee_ids),
-                    ),
-                    AdvanceSettlement,
-                    user,
-                )
-            )
-        ).all()
-        for settlement, advance in rows:
-            output.lines[advance.employee_id].append(
-                advance_refund_line(
-                    settlement_id=settlement.id,
-                    refund_amount=_d(settlement.refund_amount),
-                    advance_amount=_d(settlement.advance_amount),
-                    claims_total=_d(settlement.claims_total),
-                    settled_on=settlement.settled_on,
-                )
-            )
-        return output
-
-    async def consume(
-        self, session: AsyncSession, user: User, run: PayrollRun, line: dict[str, Any]
-    ) -> None:
-        settlement = await session.scalar(
-            tenant_scoped(
-                select(AdvanceSettlement).where(
-                    AdvanceSettlement.id == uuid.UUID(line["source"]["id"])
-                ),
-                AdvanceSettlement,
-                user,
-            )
-        )
-        reference = _reference(run)
-        if settlement is None or settlement.payroll_refund_ref not in (None, reference):
-            raise _conflict("A travel advance balance on this run")
-        settlement.payroll_refund_ref = reference
-        now = datetime.now(UTC)
-        claims = (
-            await session.scalars(
-                tenant_scoped(
-                    select(ExpenseClaim).where(
-                        ExpenseClaim.advance_settlement_id == settlement.id,
-                        ExpenseClaim.status == ExpenseClaimStatusEnum.APPROVED,
-                    ),
-                    ExpenseClaim,
-                    user,
-                )
-            )
-        ).all()
-        for claim in claims:
-            claim.status = ExpenseClaimStatusEnum.REIMBURSED
-            claim.reimbursed_in_run_id = run.id
-            claim.reimbursed_at = now
-
-
 # ── Not yet available ───────────────────────────────────────────────────────
 
 
@@ -2004,10 +1455,6 @@ PROVIDERS: tuple[InputProvider, ...] = (
     ArrearsProvider(),
     EncashmentProvider(),
     ReferralBonusProvider(),
-    ReimbursementProvider(),
-    ExpenseClaimProvider(),
-    ExpenseGenieClaimProvider(),
-    AdvanceRefundProvider(),
     RewardPerquisiteProvider(),
     AdvanceRecoveryProvider(),
     LoanEmiProvider(),
@@ -2019,6 +1466,13 @@ PROVIDERS: tuple[InputProvider, ...] = (
 )
 
 _BY_SOURCE = {provider.source_type: provider for provider in PROVIDERS}
+
+#: The claims a payroll run paid until December 2026 and a reimbursement run pays
+#: now. Spelled out, not imported: `reimbursement_sources` imports this module.
+#: A test holds it equal to `reimbursement_sources.SOURCE_TYPES`.
+PAID_IN_REIMBURSEMENT_RUNS = frozenset(
+    {"reimbursement_claim", "expense_claim", "expense_genie_claim", "advance_refund"}
+)
 
 #: Every provider's key and label, for choosing what an off-cycle run draws on.
 PROVIDER_KEYS: dict[str, str] = {provider.key: provider.label for provider in PROVIDERS}
@@ -2099,6 +1553,12 @@ async def consume_inputs(
     consumed = 0
     for line in input_lines:
         source = line.get("source") or {}
+        if source.get("type", "") in PAID_IN_REIMBURSEMENT_RUNS:
+            raise InputConsumedElsewhereError(
+                f"'{line.get('name')}' is a claim, and claims are no longer paid with salary: "
+                "they are paid in the month's reimbursement run. This run was computed "
+                "before that change. Recompute it, then approve."
+            )
         provider = _BY_SOURCE.get(source.get("type", ""))
         if provider is None:
             raise InputConsumedElsewhereError(

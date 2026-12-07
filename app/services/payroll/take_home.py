@@ -16,7 +16,7 @@ from __future__ import annotations
 import calendar
 import re
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -233,7 +233,7 @@ async def take_home(
         employee_total=sum((r.monthly for r in employee_rows), Decimal("0.00")),
         employer_total=sum((r.monthly for r in employer_rows), Decimal("0.00")),
         review_flags=list(month.review_flags),
-        warnings=_employer_pf_warnings(employee, salary, rules, month),
+        warnings=_employer_pf_warnings(employee, salary, rules, month, as_of),
     )
 
 
@@ -258,11 +258,14 @@ def _in_ctc_basis(in_ctc: EmployerPfInCtc, contributed: TakeHomeLineRead, rate: 
 
 
 def _employer_pf_warnings(
-    employee: Employee, salary: EmployeeSalary, rules: dict[str, Any], month: Any
+    employee: Employee, salary: EmployeeSalary, rules: dict[str, Any], month: Any, as_of: date
 ) -> list[str]:
     """A typed employer PF below the pension (EPS) share cannot be filed: the PF
-    return takes the EPS share first and the EPF share is what is left."""
+    return takes the EPS share first and the EPF share is what is left. The
+    admin and EDLI charges inside a typed employer PF are not filed, so it is
+    the contribution without them that has to cover the EPS share."""
     from app.services.filings.service import _eps_member
+    from app.services.payroll.engine import pf_charges_rate
 
     typed = next((c for c in salary.components if c.component_code == "PF_ER_MANUAL"), None)
     pf = rules.get("pf")
@@ -278,13 +281,29 @@ def _employer_pf_warnings(
     eps_share = (min(Decimal(month.pf_wage_base), eps_ceiling) * eps_rate / 100).quantize(
         Decimal(1), rounding=ROUND_HALF_UP
     )
-    if month.pf_employer >= eps_share:
+    contribution = Decimal(month.pf_employer) - Decimal(month.pf_employer_charges)
+    if contribution >= eps_share:
         return []
+    # The least typed figure whose contribution covers the EPS share, charges and all.
+    employer_rate = Decimal(str(pf.rules.get("employer_rate", 0)))
+    charges = pf_charges_rate(pf.rules, as_of) if employer_rate > 0 else Decimal(0)
+    at_least = (
+        (eps_share * (employer_rate + charges) / employer_rate).quantize(
+            Decimal(1), rounding=ROUND_CEILING
+        )
+        if charges
+        else eps_share
+    )
+    of_which = (
+        f" (its contribution without the admin/EDLI charges is {format_inr(contribution)})"
+        if charges
+        else ""
+    )
     return [
-        f"PF EMPLOYER CONTRIBUTION MANUAL {format_inr(month.pf_employer)} is below the pension "
-        f"(EPS) share of {format_inr(eps_share)} ({eps_rate}% of "
+        f"PF EMPLOYER CONTRIBUTION MANUAL {format_inr(month.pf_employer)}{of_which} is below "
+        f"the pension (EPS) share of {format_inr(eps_share)} ({eps_rate}% of "
         f"{format_inr(min(Decimal(month.pf_wage_base), eps_ceiling))}), so the PF return "
-        f"could not be filed. Type at least {format_inr(eps_share)}, or leave it empty for "
+        f"could not be filed. Type at least {format_inr(at_least)}, or leave it empty for "
         "the PF rules' figure."
     ]
 

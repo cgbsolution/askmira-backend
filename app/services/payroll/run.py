@@ -1047,6 +1047,7 @@ async def compute_run(
                 esi_wage_base=computation.esi_wage_base,
                 pf_employee=computation.pf_employee,
                 pf_employer=computation.pf_employer,
+                pf_employer_charges=computation.pf_employer_charges,
                 esi_employee=computation.esi_employee,
                 esi_employer=computation.esi_employer,
                 professional_tax=computation.professional_tax,

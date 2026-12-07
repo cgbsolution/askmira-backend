@@ -694,6 +694,12 @@ class Payslip(Base, UUIDMixin, TenantMixin, TimestampMixin):
 
     pf_employee: Mapped[float] = mapped_column(Numeric(12, 2), default=0, nullable=False)
     pf_employer: Mapped[float] = mapped_column(Numeric(12, 2), default=0, nullable=False)
+    #: The PF admin and EDLI charges inside `pf_employer` (its 13% is 12% + 1%).
+    #: The PF return files `pf_employer` less these. Zero on imported payslips,
+    #: whose employer PF is as the other system's register had it.
+    pf_employer_charges: Mapped[float] = mapped_column(
+        Numeric(12, 2), default=0, server_default=text("0"), nullable=False
+    )
     esi_employee: Mapped[float] = mapped_column(Numeric(12, 2), default=0, nullable=False)
     esi_employer: Mapped[float] = mapped_column(Numeric(12, 2), default=0, nullable=False)
     professional_tax: Mapped[float] = mapped_column(Numeric(12, 2), default=0, nullable=False)

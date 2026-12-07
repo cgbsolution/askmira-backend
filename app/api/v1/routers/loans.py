@@ -200,9 +200,12 @@ class ClaimRead(BaseModel):
     verification_note: str | None
     verified_at: datetime | None
     created_at: datetime
-    #: Set once an approved payroll run has paid the claim.
+    #: Set once an approved payroll run paid the claim (before December 2026,
+    #: when claims were still paid with salary).
     paid_in_run_id: uuid.UUID | None = None
-    #: That run's pay month, "October 2026".
+    #: Set once an approved reimbursement run has paid the claim.
+    paid_in_reimbursement_run_id: uuid.UUID | None = None
+    #: That run's month, "October 2026".
     paid_period: str | None = None
 
 

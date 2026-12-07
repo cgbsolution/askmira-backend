@@ -1,12 +1,13 @@
 """The workspace's own payroll choices, kept on the tenant.
 
-One today: whether approved Expense Genie claims are paid with salary. Paid
-with salary, a claim lands on the payslip as a reimbursement, goes out in the
-bank file and is marked Paid in Expense Genie when the run is approved. Off,
-payroll leaves claims alone and finance pays them from Expense Genie, so a
-payslip, the register and the bank amount carry salary only.
+One today: whether approved Expense Genie claims are paid in AskMiraa. On, a
+claim is collected into the month's reimbursement run (never the payslip: since
+December 2026 claims are not paid with salary) and is marked Paid in Expense
+Genie when that run is approved. Off, AskMiraa leaves those claims alone and
+finance pays them from Expense Genie.
 
-The default is on, which is how payroll behaved before the switch existed.
+The default is on, which is how it behaved before the switch existed. The key
+keeps its old name, `pay_expense_genie_claims`.
 Every change writes its audit entry in the same transaction as the change.
 """
 
@@ -76,9 +77,9 @@ async def save_settings(
         entity_id=tenant.id,
         changes={"before": before.model_dump(mode="json"), "after": after.model_dump(mode="json")},
         summary=(
-            "Approved Expense Genie claims are paid with salary again"
+            "Approved Expense Genie claims are paid in AskMiraa's reimbursement runs again"
             if after.pay_expense_genie_claims
-            else "Approved Expense Genie claims are no longer paid with salary"
+            else "Approved Expense Genie claims are no longer paid in AskMiraa"
         ),
         request=request,
     )

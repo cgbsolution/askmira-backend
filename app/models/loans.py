@@ -281,8 +281,19 @@ class ReimbursementClaim(Base, UUIDMixin, TenantMixin, TimestampMixin):
     # reason is not a decision the employee can act on.
     verification_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    #: The payroll run that paid it, from when claims were paid with salary.
     paid_in_run_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("payroll_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    #: The reimbursement run that paid it: set when that run is approved.
+    paid_in_reimbursement_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey(
+            "reimbursement_runs.id",
+            ondelete="RESTRICT",
+            name="fk_reimbursement_claims_paid_in_reimbursement_run_id",
+        ),
+        nullable=True,
     )
     #: Paid in a leaver's full and final settlement instead of a payroll run.
     settled_in_settlement_id: Mapped[uuid.UUID | None] = mapped_column(

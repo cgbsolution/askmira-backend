@@ -433,3 +433,41 @@ async def test_esi_wages_that_do_not_explain_the_esi_deducted_are_flagged(
         session, hr_user, month["run"].id, "esic_mc", ChallanFilters(employee_ids=[imported.id])
     )
     assert xlrd.open_workbook(file_contents=content).sheet_by_index(0).row_values(1)[3] == 29403.0
+
+
+async def test_the_ecr_files_the_12_percent_contribution_not_the_admin_edli_charges(
+    session, tenant, hr_user, legal_entity, location, month
+) -> None:
+    """Employer PF on the payslip is 13% (12% + 1% admin/EDLI); the ECR is 12%."""
+    charged = await _person(
+        session,
+        tenant,
+        legal_entity,
+        location,
+        "E007",
+        "Asha",
+        uan="101838392377",
+    )
+    await _payslip(
+        session,
+        tenant,
+        month["run"],
+        charged,
+        pf_employer=Decimal("1560.00"),
+        pf_employer_charges=Decimal("120.00"),
+        esi_employee=Decimal(0),
+        esi_employer=Decimal(0),
+    )
+    _, content, _ = await challan_files.download(
+        session, hr_user, month["run"].id, "pf_ecr_csv", ChallanFilters(employee_ids=[charged.id])
+    )
+    rows = content.decode().split("\r\n")
+    # Same as Roja's 12% line: EE 1,440, EPS 1,000, ER EPF 440. The 120 is not filed.
+    assert rows[1] == "101838392377,Asha,20000,12000,12000,12000,1440,1000,440,0,0"
+    month["nouan"].uan = "102000000003"
+    await session.commit()
+    filed = await filing_service.generate_ecr(
+        session, hr_user, legal_entity_id=legal_entity.id, year=2026, month=10
+    )
+    line = next(line for line in filed.content.split("\r\n") if line.startswith("101838392377"))
+    assert "#~#1440#~#1000#~#440#~#" in line

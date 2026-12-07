@@ -22,13 +22,14 @@ claim the employee was told was fine into a breach they cannot see.
 
 - A submitted claim goes to the employee's line manager first, then finance.
   Someone with no line manager who can decide it goes straight to finance.
-- An approved claim is paid at cost in the next regular payroll run
-  (`services/payroll/inputs.py`, `ExpenseClaimProvider`). The run's approval
-  marks it REIMBURSED with the run's id, so no claim is paid twice.
+- An approved claim is paid at cost in the next reimbursement run, apart from
+  salary (`services/payroll/reimbursement_sources.py`, `ExpenseClaimSource`).
+  The run's approval marks it REIMBURSED with the run's id, so no claim is paid
+  twice. (Until December 2026 claims were paid in the payroll run.)
 - A claim on a trip with an open travel advance waits for the advance to be
   settled. Settlement offsets the trip's claims against the advance: a
   shortfall is recovered in payroll (`payroll_recovery_ref`), a balance owed to
-  the employee is paid in payroll (`payroll_refund_ref`).
+  the employee is paid in the reimbursement run (`payroll_refund_ref`).
 - Advance issue records `disbursement_batch_id` when given; **nothing puts an
   advance into a payment file automatically**.
 - Exchange rates are read from `exchange_rate_quotes`, which is populated by an
@@ -1313,7 +1314,7 @@ async def decide_claim(
     note: str | None = None,
     request: Request | None = None,
 ) -> ExpenseClaim:
-    """Finance's decision, the last stage. An approval is paid in the next payroll."""
+    """Finance's decision, the last stage. An approval is paid in the next reimbursement run."""
     claim = await _claim_for_decision(session, user, claim_id)
     if claim.status is ExpenseClaimStatusEnum.PENDING_MANAGER:
         raise _bad_request(
@@ -1348,7 +1349,7 @@ async def decide_claim(
         next_line = (
             " It is settled against your travel advance for that trip."
             if await _open_advance_on_trip(session, user, claim.travel_request_id)
-            else " It will be paid in your next payroll."
+            else " It will be paid in the next reimbursement run, apart from your salary."
         )
     recipients = await _login_ids(session, user, {claim.employee_id})
     if claim.employee_id in recipients:
@@ -1800,13 +1801,14 @@ async def settle_advance(
         )
 
     # Approved claims on this trip that nothing has paid yet. One already paid
-    # in a payroll run, or already offset against another advance, has reached
-    # the employee once; counting it here would pay it again.
+    # in a payroll or reimbursement run, or already offset against another
+    # advance, has reached the employee once; counting it here would pay it again.
     claim_stmt = tenant_scoped(
         select(ExpenseClaim)
         .where(ExpenseClaim.travel_request_id == row.travel_request_id)
         .where(ExpenseClaim.status == ExpenseClaimStatusEnum.APPROVED)
         .where(ExpenseClaim.reimbursed_in_run_id.is_(None))
+        .where(ExpenseClaim.reimbursed_in_reimbursement_run_id.is_(None))
         .where(ExpenseClaim.advance_settlement_id.is_(None)),
         ExpenseClaim,
         user,
@@ -1852,8 +1854,9 @@ async def settle_advance(
         outcome=SettlementOutcomeEnum(result.outcome.value),
         recovery_amount=result.recovery_amount,
         refund_amount=result.refund_amount,
-        # Null until a payroll run's approval takes the recovery or pays the
-        # balance. Setting either here would record money that has not moved.
+        # Null until a payroll run's approval takes the recovery, or a
+        # reimbursement run's pays the balance. Setting either here would record
+        # money that has not moved.
         payroll_recovery_ref=None,
         payroll_refund_ref=None,
         settled_on=settled_on,
@@ -1914,7 +1917,7 @@ async def settle_advance(
         {
             "amount": str(result.refund_amount),
             "reference": None,
-            "note": "Paid to the employee in the next payroll run, as a non-taxable line.",
+            "note": "Paid to the employee in the next reimbursement run, not taxed.",
         }
         if result.outcome is advance_engine.SettlementOutcome.REFUND_DUE_TO_EMPLOYEE
         else None
@@ -2325,12 +2328,15 @@ def expense_posture() -> dict[str, Any]:
             "A submitted claim or trip goes to the employee's line manager, then "
             "to finance. Someone with no line manager who can decide goes "
             "straight to finance. Nobody decides their own.",
-            "An approved claim is paid at cost, untaxed, in the next regular "
-            "payroll run, and marked reimbursed with that run when the run is "
-            "approved. A claim is never paid by two runs.",
+            "An approved claim is paid at cost, untaxed, in the next "
+            "reimbursement run (apart from salary), and marked reimbursed with "
+            "that run when the run is approved. A claim is never paid by two runs.",
             "Claims on a trip with an open advance wait for its settlement: an "
             "under-spent advance is recovered in payroll within net pay, and a "
-            "trip that cost more than its advance has the balance paid in payroll.",
+            "trip that cost more than its advance has the balance paid in the "
+            "reimbursement run.",
+            "A claim of somebody who has left is paid in their company's "
+            "reimbursement run unless their full and final settlement paid it.",
         ],
         "not_built": [
             "No advance is placed into a disbursement batch automatically; the "
@@ -2344,10 +2350,10 @@ def expense_posture() -> dict[str, Any]:
             "amount-based extra levels or delegation rules.",
             "No escalation notification for an ageing advance. The ageing "
             "report exists and nothing emails it.",
-            "An employee who has left is not in a payroll run, so a claim of "
-            "theirs approved after they leave is not paid automatically; add it "
-            "to their full and final settlement.",
             "Receipts are stored in the database, validated by their bytes, until "
             "object storage exists.",
+            "A reimbursement run makes no bank file. Its Excel sheet lists each "
+            "person's salary account and amount, but the transfer is not built in "
+            "a bank's upload format the way payroll's Bank files are.",
         ],
     }

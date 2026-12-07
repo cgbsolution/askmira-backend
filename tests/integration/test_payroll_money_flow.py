@@ -2,10 +2,12 @@
 
 Approved money reaching the person it is owed to, exactly once:
 
-- an expense claim goes to the line manager, then finance, is paid in the next
-  payroll run and is marked reimbursed with that run when the run is approved;
-- a trip whose claims exceed its advance has the balance paid in payroll, and
-  the claims covered by the advance are not paid a second time;
+- an expense claim goes to the line manager, then finance, is paid in the
+  month's reimbursement run (never with salary) and is marked reimbursed with
+  that run when the run is approved;
+- a trip whose claims exceed its advance has the balance paid in the
+  reimbursement run, and the claims covered by the advance are not paid a
+  second time;
 - a joiner and a leaver are paid only for the days they were employed;
 - a full and final settlement is recorded as paid, with its bank reference;
 - Form 16 Part B is produced from a completed year's approved payroll.
@@ -54,6 +56,8 @@ from app.services.expenses import reads
 from app.services.expenses import service as expenses
 from app.services.payroll import inputs as payroll_inputs
 from app.services.payroll import payslips as payslip_service
+from app.services.payroll import reimbursement_run as reimbursement_service
+from app.services.payroll import reimbursement_sources
 from app.services.payroll import rule_sets as rule_set_service
 from app.services.payroll import run as run_service
 from app.services.payroll import service as salary_service
@@ -207,8 +211,29 @@ async def _run(session, org, year: int, month: int):
     return run
 
 
+async def _reimburse(session, org, year: int, month: int):
+    """The month's reimbursement run, opened and collected by the maker."""
+    run = await reimbursement_service.create_run(
+        session,
+        org["maker"],
+        legal_entity_id=org["entity"].id,
+        period_year=year,
+        period_month=month,
+    )
+    return await reimbursement_service.collect_run(session, org["maker"], run.id)
+
+
+def _claim_lines(slip) -> list[dict]:
+    """Lines on a payslip that pay a claim back: there must never be any."""
+    return [
+        line
+        for line in (slip.input_lines or [])
+        if (line.get("source") or {}).get("type") in payroll_inputs.PAID_IN_REIMBURSEMENT_RUNS
+    ]
+
+
 # ═══════════════════════════════════════════════════════════════════════════
-# Claim → line manager → finance → payroll run → reimbursed
+# Claim → line manager → finance → reimbursement run → reimbursed
 # ═══════════════════════════════════════════════════════════════════════════
 
 
@@ -292,7 +317,7 @@ async def test_a_claim_is_approved_twice_paid_once_and_joiners_and_leavers_are_p
     assert claim.status is ExpenseClaimStatusEnum.APPROVED
     assert "expenses.claim.decided" in await _events(session, staff)
     read = await reads.get_claim(session, staff, claim_id)
-    assert read.payment_note == "Approved. It is paid in your next payroll."
+    assert read.payment_note == "Approved. It is paid in the next reimbursement run."
     assert read.manager_decided_by_name == boss.full_name
 
     # Someone with no line manager goes straight to finance.
@@ -320,18 +345,17 @@ async def test_a_claim_is_approved_twice_paid_once_and_joiners_and_leavers_are_p
     assert trip.status is TravelRequestStatusEnum.APPROVED
     assert [step["stage"] for step in trip.approvals] == ["manager", "finance"]
 
-    # ── The run pays it, and consumes it only at approval ───────────────────
+    # ── The payroll run pays salary only: no claim on any payslip ───────────
     run = await _run(session, org, *SEPTEMBER)
     computed = await run_service.compute_run(session, maker, run.id)
     assert computed.status is PayrollRunStatus.PENDING_REVIEW, computed.error_log
 
     staff_slip = await _slip(session, run.id, org["staff_emp"].id)
-    lines = {line["code"]: line for line in staff_slip.input_lines}
-    assert lines["EXPENSE_REIMB"]["amount"] == "1250.50"
-    assert lines["EXPENSE_REIMB"]["taxable_amount"] == "0.00"
-    assert lines["EXPENSE_REIMB"]["source"] == {"type": "expense_claim", "id": str(claim_id)}
-    await session.refresh(claim)
-    assert claim.status is ExpenseClaimStatusEnum.APPROVED, "nothing is consumed at compute"
+    loner_slip = await _slip(session, run.id, org["loner_emp"].id)
+    assert _claim_lines(staff_slip) == [] and _claim_lines(loner_slip) == []
+    # Same pay as somebody with no claim at all.
+    assert staff_slip.net_pay == loner_slip.net_pay
+    assert staff_slip.gross_earnings == loner_slip.gross_earnings
 
     # Joiner and leaver: paid for the days they were employed.
     joiner_slip = await _slip(session, run.id, joiner.id)
@@ -351,32 +375,55 @@ async def test_a_claim_is_approved_twice_paid_once_and_joiners_and_leavers_are_p
     assert approved.status is PayrollRunStatus.APPROVED
     claim = await session.scalar(select(ExpenseClaim).where(ExpenseClaim.id == claim_id))
     await session.refresh(claim)
-    assert claim.status is ExpenseClaimStatusEnum.REIMBURSED
-    assert claim.reimbursed_in_run_id == run.id and claim.reimbursed_at is not None
-    read = await reads.get_claim(session, staff, claim_id)
-    assert read.reimbursed_in_period == "September 2026"
-    assert read.payment_note.startswith("Included in the approved September 2026 payroll")
+    assert claim.status is ExpenseClaimStatusEnum.APPROVED, "payroll does not pay claims"
+    assert claim.reimbursed_in_run_id is None
 
     # The leaver's settlement is told the run already paid their final days.
     sources = await operations.settlement_sources(session, maker, leaver_exit_id)
     assert any("already paid 10 day(s)" in note for note in sources["notes"])
 
+    # ── The reimbursement run pays it, and consumes it only at approval ─────
+    reimbursement = await _reimburse(session, org, *SEPTEMBER)
+    assert reimbursement.status == "pending_review"
+    detail = await reimbursement_service.run_detail(session, maker, reimbursement.id)
+    by_source = {line["source_id"]: line for line in detail["lines"]}
+    staff_line = by_source[str(claim_id)]
+    assert staff_line["code"] == "EXPENSE_REIMB" and staff_line["source_type"] == "expense_claim"
+    assert staff_line["amount"] == Decimal("1250.50")
+    assert str(lone_id) not in by_source, "submitted, not yet approved by finance"
+    assert reimbursement.total_amount == Decimal("1250.50")
+    assert (reimbursement.employee_count, reimbursement.item_count) == (1, 1)
+    await session.refresh(claim)
+    assert claim.status is ExpenseClaimStatusEnum.APPROVED, "nothing is consumed at collect"
+
+    # Whoever collected it cannot approve it.
+    with pytest.raises(HTTPException) as exc:
+        await reimbursement_service.approve_run(session, maker, reimbursement.id)
+    assert exc.value.status_code == 403
+
+    locked = await reimbursement_service.approve_run(session, checker, reimbursement.id)
+    assert locked.status == "approved"
+    await session.refresh(claim)
+    assert claim.status is ExpenseClaimStatusEnum.REIMBURSED
+    assert claim.reimbursed_in_reimbursement_run_id == reimbursement.id
+    assert claim.reimbursed_in_run_id is None and claim.reimbursed_at is not None
+    read = await reads.get_claim(session, staff, claim_id)
+    assert read.reimbursed_in_period == "September 2026"
+    assert read.payment_note.startswith("Included in the approved September 2026 reimbursement run")
+
     # A later run finds nothing left to pay.
-    scope = payroll_inputs.RunScope(
-        run=approved,
+    scope = reimbursement_sources.ReimbursementScope(
         period_start=date(2026, 10, 1),
         period_end=date(2026, 10, 31),
-        period="2026-10",
         employee_ids=frozenset({org["staff_emp"].id}),
-        fy_start=date(2026, 4, 1),
-        fy_end=date(2027, 3, 31),
     )
-    later = await payroll_inputs.ExpenseClaimProvider().collect(session, maker, scope)
+    later = await reimbursement_sources.ExpenseClaimSource().collect(session, maker, scope)
     assert not later.lines
 
     await run_service.mark_paid(session, checker, run.id)
+    await reimbursement_service.mark_paid(session, checker, reimbursement.id)
     read = await reads.get_claim(session, staff, claim_id)
-    assert read.payment_note == "Paid in September 2026 payroll."
+    assert read.payment_note == "Paid in the September 2026 reimbursement run."
 
     # The payslip as a PDF: the employee's only once published; HR's audited.
     with pytest.raises(HTTPException) as exc:
@@ -422,7 +469,7 @@ async def _through_both_stages(session, org, claim_id) -> None:
     await expenses.decide_claim(session, org["maker"], claim_id=claim_id, approve=True)
 
 
-async def test_the_balance_over_an_advance_is_paid_in_payroll_and_the_trip_only_once(
+async def test_the_balance_over_an_advance_is_paid_in_reimbursements_and_the_trip_only_once(
     session: AsyncSession, tenant, legal_entity, location
 ) -> None:
     org = await _org(session, tenant, legal_entity, location)
@@ -454,13 +501,11 @@ async def test_the_balance_over_an_advance_is_paid_in_payroll_and_the_trip_only_
         await _through_both_stages(session, org, claim_id)
 
     # While the advance is open, the claims wait: the advance already paid for the trip.
-    run = await _run(session, org, *SEPTEMBER)
-    computed = await run_service.compute_run(session, maker, run.id)
-    slip = await _slip(session, run.id, org["staff_emp"].id)
-    assert not [line for line in slip.input_lines if line["code"] == "EXPENSE_REIMB"]
+    reimbursement = await _reimburse(session, org, *SEPTEMBER)
+    assert reimbursement.item_count == 0 and reimbursement.status == "draft"
     assert any(
-        n.get("key") == "expense_claims" and "advance is not settled" in n["message"]
-        for n in computed.input_notices
+        n["key"] == "expense_claims" and "advance is not settled" in n["message"]
+        for n in reimbursement.notices
     )
     read = await reads.get_claim(session, org["staff"], first)
     assert "travel advance" in read.payment_note
@@ -471,26 +516,31 @@ async def test_the_balance_over_an_advance_is_paid_in_payroll_and_the_trip_only_
     assert result["outcome"] == "refund_due_to_employee"
     assert result["payroll_refund"]["amount"] == "1800.00"
 
-    # Recomputed, the run pays the balance — not the claims, which the advance covered.
+    # The payroll run never pays the balance with salary.
+    run = await _run(session, org, *SEPTEMBER)
     await run_service.compute_run(session, maker, run.id)
-    slip = await _slip(session, run.id, org["staff_emp"].id)
-    codes = [line["code"] for line in slip.input_lines]
-    assert codes.count("ADVANCE_REFUND") == 1 and "EXPENSE_REIMB" not in codes
-    refund = next(line for line in slip.input_lines if line["code"] == "ADVANCE_REFUND")
-    assert refund["amount"] == "1800.00"
+    assert _claim_lines(await _slip(session, run.id, org["staff_emp"].id)) == []
 
-    await run_service.approve_run(session, checker, run.id)
+    # Collected again, the reimbursement run pays the balance — not the claims,
+    # which the advance covered.
+    reimbursement = await reimbursement_service.collect_run(session, maker, reimbursement.id)
+    detail = await reimbursement_service.run_detail(session, maker, reimbursement.id)
+    codes = [line["code"] for line in detail["lines"]]
+    assert codes == ["ADVANCE_REFUND"]
+    assert detail["lines"][0]["amount"] == Decimal("1800.00")
+
+    await reimbursement_service.approve_run(session, checker, reimbursement.id)
     settlement = await session.scalar(
         select(AdvanceSettlement).where(AdvanceSettlement.advance_id == advance.id)
     )
     await session.refresh(settlement)
-    assert settlement.payroll_refund_ref == f"payroll_run:{run.id}"
+    assert settlement.payroll_refund_ref == f"reimbursement_run:{reimbursement.id}"
     for claim_id in (first, second):
         claim = await session.scalar(select(ExpenseClaim).where(ExpenseClaim.id == claim_id))
         await session.refresh(claim)
         assert claim.status is ExpenseClaimStatusEnum.REIMBURSED
         assert claim.advance_settlement_id == settlement.id
-        assert claim.reimbursed_in_run_id == run.id
+        assert claim.reimbursed_in_reimbursement_run_id == reimbursement.id
     read = await reads.get_claim(session, org["staff"], first)
     assert "balance after your travel advance" in read.payment_note
 

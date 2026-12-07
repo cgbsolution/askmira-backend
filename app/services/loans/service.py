@@ -752,12 +752,21 @@ async def list_claims(
     labels = await _employee_labels(session, user, {claim.employee_id for claim in claims})
     names = {c.code: c.name for c in await list_components(session, user)}
     paid_in = await paid_periods(session, user, {c.paid_in_run_id for c in claims})
+    paid_in_reimbursements = await reimbursement_run_periods(
+        session, user, {c.paid_in_reimbursement_run_id for c in claims}
+    )
+
+    def paid_period(claim: ReimbursementClaim) -> str | None:
+        if claim.paid_in_reimbursement_run_id:
+            return paid_in_reimbursements.get(claim.paid_in_reimbursement_run_id)
+        return paid_in.get(claim.paid_in_run_id) if claim.paid_in_run_id else None
+
     return [
         (
             claim,
             labels.get(claim.employee_id),
             names.get(claim.component_code),
-            paid_in.get(claim.paid_in_run_id) if claim.paid_in_run_id else None,
+            paid_period(claim),
         )
         for claim in claims
     ]
@@ -777,6 +786,29 @@ async def paid_periods(
                     PayrollRun.id.in_(wanted)
                 ),
                 PayrollRun,
+                user,
+            )
+        )
+    ).all()
+    return {run_id: f"{calendar.month_name[month]} {year}" for run_id, year, month in rows}
+
+
+async def reimbursement_run_periods(
+    session: AsyncSession, user: User, run_ids: set[uuid.UUID | None]
+) -> dict[uuid.UUID, str]:
+    """The month of each reimbursement run, as "December 2026"."""
+    from app.models.reimbursement_run import ReimbursementRun
+
+    wanted = {run_id for run_id in run_ids if run_id is not None}
+    if not wanted:
+        return {}
+    rows = (
+        await session.execute(
+            tenant_scoped(
+                select(
+                    ReimbursementRun.id, ReimbursementRun.period_year, ReimbursementRun.period_month
+                ).where(ReimbursementRun.id.in_(wanted)),
+                ReimbursementRun,
                 user,
             )
         )
@@ -888,7 +920,8 @@ async def verify_claim(
                     f"₹{group_indian(Decimal(str(claim.accepted_amount)).quantize(Decimal('0.01')))}"
                 ),
                 "next_line": (
-                    " The accepted amount is paid, tax-free, in your next payroll."
+                    " The accepted amount is paid, tax-free, in the next reimbursement run "
+                    "(apart from your salary)."
                     if decision is not ClaimStatus.REJECTED
                     else ""
                 ),

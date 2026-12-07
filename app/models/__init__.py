@@ -597,6 +597,11 @@ from app.models.recruiting import (
     ReferralStatusEnum,
     ShareChannelEnum,
 )
+from app.models.reimbursement_run import (
+    ReimbursementRun,
+    ReimbursementRunLine,
+    ReimbursementRunStatus,
+)
 from app.models.reporting import (
     Cadence,
     ChartType,
@@ -1132,6 +1137,9 @@ __all__ = [
     "RegularisationStatus",
     "ReimbursementClaim",
     "ReimbursementComponent",
+    "ReimbursementRun",
+    "ReimbursementRunLine",
+    "ReimbursementRunStatus",
     "Report",
     "ReportDelivery",
     "ReportRun",

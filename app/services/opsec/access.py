@@ -82,6 +82,7 @@ STEP_UP_ACTIONS: frozenset[str] = frozenset(
         "data.bulk_export",
         # Same shape.
         "payroll.run_approve",
+        "reimbursement.run_approve",
         "dpdp.erasure_execute",
         "retention.execute_run",
         "user.role_change",
@@ -102,6 +103,9 @@ _STEP_UP_REASONS: dict[str, str] = {
     ),
     "data.bulk_export": ("This takes a lot of people's records out of the product at once."),
     "payroll.run_approve": "This finalises what everybody is paid this month.",
+    "reimbursement.run_approve": (
+        "This finalises the claims paid back to your people this month."
+    ),
     "dpdp.erasure_execute": "This deletes somebody's records permanently.",
     "retention.execute_run": "This deletes or anonymises records in bulk.",
     "user.role_change": (
