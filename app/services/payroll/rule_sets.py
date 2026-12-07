@@ -33,7 +33,7 @@ from app.models.audit import AuditAction
 from app.models.employee import Gender
 from app.models.payroll import PayrollRuleSet
 from app.models.user import User
-from app.schemas.payroll_run import RuleSetCreate, RuleSetRead
+from app.schemas.payroll_run import RuleSetCreate, RuleSetRead, RuleStandardRead
 from app.services import audit
 from app.services.payroll.engine import (
     ESI_WAGE_BASES,
@@ -41,6 +41,7 @@ from app.services.payroll.engine import (
     PRORATION_ROUNDINGS,
     PRORATION_RULE_TYPE,
 )
+from app.services.payroll.standards import STANDARDS
 
 #: Levied by a state; the jurisdiction is the state code.
 STATE_RULE_TYPES = frozenset({"professional_tax", "labour_welfare_fund"})
@@ -431,6 +432,62 @@ async def list_rule_sets(
         )
     ).all()
     return await _reads(session, user, list(rows))
+
+
+async def list_standards(session: AsyncSession, user: User) -> list[RuleStandardRead]:
+    """AskMiraa's built-in standards, each with the workspace's version that
+    replaces it, if one does.
+
+    The version that counts is the one of the standard's type in force from its
+    date on: the open one, else the latest reaching past the standard's date. A
+    standard with keys is replaced only by a version that sets one of them.
+    """
+    types = {standard.rule_type for standard in STANDARDS}
+    rows = (
+        await session.scalars(
+            tenant_scoped(
+                select(PayrollRuleSet).where(PayrollRuleSet.rule_type.in_(types)),
+                PayrollRuleSet,
+                user,
+            ).order_by(PayrollRuleSet.effective_from.desc(), PayrollRuleSet.version.desc())
+        )
+    ).all()
+    reads: list[RuleStandardRead] = []
+    for standard in STANDARDS:
+        reaching = [
+            row
+            for row in rows
+            if row.rule_type == standard.rule_type
+            and (row.effective_to is None or row.effective_to >= standard.effective_from)
+        ]
+        current = next((row for row in reaching if row.effective_to is None), None) or next(
+            iter(reaching), None
+        )
+        replaces = current is not None and (
+            not standard.keys or any(key in (current.rules or {}) for key in standard.keys)
+        )
+        reads.append(
+            RuleStandardRead(
+                code=standard.code,
+                rule_type=standard.rule_type,
+                title=standard.title,
+                effective_from=standard.effective_from,
+                added_on=standard.added_on,
+                rules=standard.rules,
+                summary=standard.summary,
+                before=standard.before,
+                after=standard.after,
+                example=standard.example,
+                change=standard.change,
+                keys=list(standard.keys),
+                status="replaced" if replaces else "in_force",
+                replaced_by_id=current.id if replaces and current else None,
+                replaced_by_version=current.version if replaces and current else None,
+                replaced_by_effective_from=current.effective_from if replaces and current else None,
+                replaced_by_approved=current.is_approved if replaces and current else None,
+            )
+        )
+    return reads
 
 
 async def create_rule_set(

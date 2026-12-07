@@ -474,6 +474,34 @@ class RuleSetRead(BaseModel):
     caller_may_approve: bool
 
 
+class RuleStandardRead(BaseModel):
+    """A built-in payroll standard, and whether this workspace is on it."""
+
+    code: str
+    #: The rule-set type whose versions can replace it.
+    rule_type: str
+    title: str
+    #: Applies to periods ending on or after this date.
+    effective_from: date
+    #: When AskMiraa started applying it.
+    added_on: date
+    #: What a version would say to the same effect.
+    rules: dict[str, Any]
+    summary: str
+    before: str
+    after: str
+    example: str
+    change: str
+    #: A version setting any of these replaces it; empty: any version of the type.
+    keys: list[str]
+    #: "replaced": the workspace's own version of `rule_type` in force replaces it.
+    status: Literal["in_force", "replaced"]
+    replaced_by_id: uuid.UUID | None = None
+    replaced_by_version: int | None = None
+    replaced_by_effective_from: date | None = None
+    replaced_by_approved: bool | None = None
+
+
 # ── Salaries ────────────────────────────────────────────────────────────────
 
 
@@ -555,6 +583,7 @@ __all__ = [
     "RuleSetCreate",
     "RuleSetRead",
     "RuleSetUsedRead",
+    "RuleStandardRead",
     "RunImportSummaryRead",
     "RunMarkPaid",
     "RunOrigin",

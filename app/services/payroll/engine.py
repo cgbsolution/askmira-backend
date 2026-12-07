@@ -37,6 +37,14 @@ from app.models.payroll import (
 )
 from app.services.loans.recovery import RecoveryError, plan_recovery
 from app.services.payroll.salary_structure import round_to_structure
+from app.services.payroll.standards import (
+    PF_CHARGES_KEY,
+    STANDARD_PF_CHARGES_FROM,
+    STANDARD_PF_CHARGES_RATE,
+    STANDARD_PRORATION_CODES,
+    STANDARD_PRORATION_FROM,
+    STANDARD_PRORATION_ROUNDING,
+)
 from app.services.payroll.statutory import (
     PfElection,
     StatutoryError,
@@ -73,35 +81,8 @@ PRORATION_RULE_TYPE = "proration"
 #: "structure": to the salary structure's rounding (whole rupees, usually), as
 #: a register does by hand. "paise": to the paisa.
 PRORATION_ROUNDINGS = frozenset({"structure", "paise"})
-#: The standard pay pro-rating every workspace gets, with no version of its own,
-#: for periods ending on or after `STANDARD_PRORATION_FROM`: bonus, gratuity,
-#: their provisions and typed PF / ESIC are earned by the day like Basic, so a
-#: short month pays its share, rounded as the salary structure rounds. A
-#: workspace's own approved version replaces it from that version's date (an
-#: empty `pro_rate_codes` turns it off). Earlier periods compute as they were
-#: paid: the standard did not exist then.
-STANDARD_PRORATION_CODES = (
-    "BONUS",
-    "GRATUITY",
-    "BONUS_PROVISION",
-    "GRATUITY_PROVISION",
-    "PF_MANUAL",
-    "PF_ER_MANUAL",
-    "ESIC_MANUAL",
-    "ESIC_ER_MANUAL",
-)
-STANDARD_PRORATION_ROUNDING = "structure"
-STANDARD_PRORATION_FROM = date(2026, 11, 1)
-#: The PF admin and EDLI charges (0.5% + 0.5%) the employer pays on top of its
-#: 12% contribution, so employer PF is 13% of PF wages: 3,250 at the 25,000
-#: ceiling, as CTC sheets and registers show it. Every workspace gets it for
-#: periods ending on or after `STANDARD_PF_CHARGES_FROM`, with no PF version
-#: saying otherwise; a PF version's own `employer_charges_rate` replaces it (0
-#: turns it off). The charges sit in the payslip's employer PF and are kept
-#: apart (`pf_employer_charges`): the PF return files the contribution alone.
-STANDARD_PF_CHARGES_RATE = Decimal("1")
-STANDARD_PF_CHARGES_FROM = date(2026, 11, 1)
-PF_CHARGES_KEY = "employer_charges_rate"
+# The standards' values live in `standards.py`, beside the list the Rule sets
+# page shows, so what HR reads there is what payroll computes.
 #: Typed statutory amounts that are a full month's figure, so a part month
 #: pro-rates them. Professional Tax is a slab, LWF a fixed levy and TDS the
 #: month's tax: those are never pro-rated.

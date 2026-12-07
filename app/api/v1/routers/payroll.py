@@ -33,6 +33,7 @@ from app.schemas.payroll_run import (
     RuleSetApprove,
     RuleSetCreate,
     RuleSetRead,
+    RuleStandardRead,
     RunCancel,
     RunMarkPaid,
     RunOrigin,
@@ -79,6 +80,13 @@ async def list_rule_sets(
     return await rule_set_service.list_rule_sets(
         session, user, rule_type=rule_type, jurisdiction=jurisdiction, as_of=as_of
     )
+
+
+@router.get("/rule-sets/standards", response_model=list[RuleStandardRead])
+async def list_rule_standards(user: CurrentUser, session: DbSession) -> list[RuleStandardRead]:
+    """AskMiraa's built-in payroll standards, each in force or replaced by the
+    workspace's own version, so the Rule sets page shows every rule payroll uses."""
+    return await rule_set_service.list_standards(session, user)
 
 
 @router.post(
