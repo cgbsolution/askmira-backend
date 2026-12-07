@@ -241,6 +241,22 @@ async def test_hr_puts_people_on_a_project_in_one_go(
     assert "Project" in csv.text.splitlines()[0]
     assert "DXC INET" in csv.text
 
+    # The directory filters by client too: everyone on any of its projects,
+    # however the name is cased or spaced.
+    by_client = await client.get(
+        f"{API}/employees", params={"client": "  dxc technology "}, headers=bearer(hr)
+    )
+    assert {row["employee_code"] for row in by_client.json()["items"]} == {"P001", "P002", "P003"}
+    nobody = await client.get(f"{API}/employees", params={"client": "JK Paper"}, headers=bearer(hr))
+    assert nobody.json()["items"] == []
+    exported = await client.post(
+        f"{API}/employees/export",
+        json={"file_type": "csv", "client": "DXC Technology"},
+        headers=bearer(hr),
+    )
+    assert exported.status_code == 200, exported.text
+    assert "P001" in exported.text and "P004" not in exported.text
+
     # A closed project takes nobody new; null takes people off every project.
     body = {"employee_ids": [str(two.id)], "project_id": str(closed.id)}
     response = await client.patch(url, json=body, headers=bearer(hr))

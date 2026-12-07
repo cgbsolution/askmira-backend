@@ -61,6 +61,9 @@ async def list_employees(
     ),
     project_id: uuid.UUID | None = None,
     without_project: bool = Query(default=False, description="Only people on no project."),
+    client: str | None = Query(
+        default=None, max_length=160, description="Only people on a project of this client."
+    ),
     employment_status: EmploymentStatus | None = Query(default=None, alias="status"),
     current: bool = Query(
         default=False, description="Everybody who has not left: every status but exited."
@@ -87,6 +90,7 @@ async def list_employees(
         without_legal_entity=without_legal_entity,
         project_id=project_id,
         without_project=without_project,
+        client=client,
         status_filter=employment_status.value if employment_status else None,
         current_only=current,
         reporting_line_only=reporting_line,
@@ -133,6 +137,7 @@ async def export_directory(
     without_legal_entity: bool = False,
     project_id: uuid.UUID | None = None,
     without_project: bool = False,
+    client: str | None = Query(default=None, max_length=160),
     employment_status: EmploymentStatus | None = Query(default=None, alias="status"),
     current: bool = False,
     file_type: Literal["xlsx", "csv"] = Query(default="csv", alias="format"),
@@ -155,6 +160,7 @@ async def export_directory(
             without_legal_entity=without_legal_entity,
             project_id=project_id,
             without_project=without_project,
+            client=client,
             status_filter=employment_status.value if employment_status else None,
             current_only=current,
         ),
@@ -188,6 +194,7 @@ async def export_employees(
             without_legal_entity=payload.without_legal_entity,
             project_id=payload.project_id,
             without_project=payload.without_project,
+            client=payload.client,
             status_filter=payload.status.value if payload.status else None,
             current_only=payload.current,
         ),

@@ -780,6 +780,7 @@ class ExportFilters:
     without_legal_entity: bool = False
     project_id: uuid.UUID | None = None
     without_project: bool = False
+    client: str | None = None
     status_filter: str | None = None
     current_only: bool = False
 
@@ -793,6 +794,7 @@ class ExportFilters:
             "without_legal_entity": self.without_legal_entity,
             "project_id": text(self.project_id),
             "without_project": self.without_project,
+            "client": self.client,
             "department_id": text(self.department_id),
             "location_id": text(self.location_id),
             "manager_id": text(self.manager_id),
@@ -878,6 +880,7 @@ async def _people(
         without_legal_entity=filters.without_legal_entity,
         project_id=filters.project_id,
         without_project=filters.without_project,
+        client=filters.client,
         status_filter=filters.status_filter,
         current_only=filters.current_only,
     )

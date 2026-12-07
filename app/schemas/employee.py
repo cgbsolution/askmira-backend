@@ -255,6 +255,7 @@ class EmployeeExportRequest(BaseModel):
     without_legal_entity: bool = False
     project_id: uuid.UUID | None = None
     without_project: bool = False
+    client: str | None = Field(default=None, max_length=160)
     status: EmploymentStatus | None = None
     current: bool = False
 

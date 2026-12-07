@@ -197,6 +197,7 @@ async def list_employees(
     without_legal_entity: bool = False,
     project_id: uuid.UUID | None = None,
     without_project: bool = False,
+    client: str | None = None,
     status_filter: str | None = None,
     current_only: bool = False,
     reporting_line_only: bool = False,
@@ -236,6 +237,7 @@ async def list_employees(
         without_legal_entity=without_legal_entity,
         project_id=project_id,
         without_project=without_project,
+        client=client,
         status_filter=status_filter,
         current_only=current_only,
         include_deleted=include_deleted,
@@ -263,6 +265,7 @@ def filter_directory(
     without_legal_entity: bool = False,
     project_id: uuid.UUID | None = None,
     without_project: bool = False,
+    client: str | None = None,
     status_filter: str | None = None,
     current_only: bool = False,
     include_deleted: bool = False,
@@ -286,6 +289,17 @@ def filter_directory(
         stmt = stmt.where(Employee.project_id == project_id)
     if without_project:
         stmt = stmt.where(Employee.project_id.is_(None))
+    if client and client.strip():
+        # A client is free text on its projects: everyone on any project of
+        # theirs, however its name was cased or spaced when typed in.
+        stmt = stmt.where(
+            Employee.project_id.in_(
+                select(Project.id).where(
+                    Project.tenant_id == Employee.tenant_id,
+                    func.lower(func.trim(Project.client)) == client.strip().lower(),
+                )
+            )
+        )
     if status_filter:
         stmt = stmt.where(Employee.status == status_filter)
     if search and search.strip():
@@ -317,6 +331,7 @@ async def directory_csv(
     without_legal_entity: bool = False,
     project_id: uuid.UUID | None = None,
     without_project: bool = False,
+    client: str | None = None,
     status_filter: str | None = None,
     current_only: bool = False,
     request: Request | None = None,
@@ -340,6 +355,7 @@ async def directory_csv(
             without_legal_entity=without_legal_entity,
             project_id=project_id,
             without_project=without_project,
+            client=client,
             status_filter=status_filter,
             current_only=current_only,
         ),
