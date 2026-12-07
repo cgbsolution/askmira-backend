@@ -1,9 +1,10 @@
 """Employer PF as a CTC shows it: what the salary's structure keeps inside the CTC.
 
-A structure sets aside 13% (12% PF + 0.5% admin + 0.5% EDLI); payroll
-contributes, and the PF return files, 12%. The Salary master and the letter's
-annexure show the 13%, so their rows add up to the CTC. Payroll and the return
-stay on the 12%: admin and EDLI charges are not the employee's EPF.
+A structure sets aside 13% (12% PF + 0.5% admin + 0.5% EDLI). From November
+2026 payroll charges the same 13% (the standard admin/EDLI charges), so the
+Salary master, the letter's annexure and the payslip all show it and the rows
+add up to the CTC. The PF return still files the 12%: admin and EDLI charges
+are not the employee's EPF.
 
 The case is a real offer: CTC 24,000 a month on "50% Basic - Without Gratuity".
 """
@@ -130,7 +131,7 @@ async def test_the_salary_master_shows_the_employer_pf_kept_in_the_ctc(
     take_home = await _take_home(session, hr_user, employee)
     pf = _employer_pf(take_home)
     assert (pf.monthly, pf.annual) == (Decimal("1560.00"), Decimal("18720.00"))
-    assert pf.basis == "12% PF + 1% admin/EDLI on PF wages ₹12,000"
+    assert pf.basis == "13% of PF wages ₹12,000 (12% PF + 1% admin/EDLI)"
     assert take_home.employer_total == Decimal("1950.00")
     # The employee's side does not move.
     assert take_home.employee_total == Decimal("1730.00")
@@ -174,18 +175,19 @@ async def test_the_preview_shows_the_same_employer_pf_while_hr_types(
     assert not session.new  # the unsaved salary never joins the session
 
 
-async def test_payroll_and_the_pf_return_stay_on_the_contribution(
+async def test_payroll_charges_13_percent_and_the_pf_return_files_12(
     session: AsyncSession, hr_user: User, employee: Employee
 ) -> None:
     salary = await _salary(session, hr_user, employee)
     month = await one_month(session, hr_user, employee, salary, START)
-    assert month.pf_employer == Decimal("1440.00")
+    assert month.pf_employer == Decimal("1560.00")
+    assert month.pf_employer_charges == Decimal("120.00")
     ecr = compute_ecr_wages(
         rules=PF_RULES,
         gross_earnings=month.gross_earnings,
         pf_wage_base=month.pf_wage_base,
         pf_employee=month.pf_employee,
-        pf_employer=month.pf_employer,
+        pf_employer=month.pf_employer - month.pf_employer_charges,
         lop_days=Decimal(0),
     )
     assert (ecr.eps_contribution, ecr.employer_epf_share) == (Decimal("1000"), Decimal("440"))
@@ -197,23 +199,24 @@ async def test_a_typed_employer_pf_is_never_replaced(
     await _salary(session, hr_user, employee, amounts={**SPLIT, "PF_ER_MANUAL": "1500"})
     pf = _employer_pf(await _take_home(session, hr_user, employee))
     assert pf.monthly == Decimal("1500.00")
-    assert pf.basis == "Typed on the Salary master (MANUAL row)"
+    # The typed figure is the whole of it; 1/13 of it is admin/EDLI, not filed.
+    assert pf.basis == "Typed on the Salary master (MANUAL row), of which ₹115 admin/EDLI (1%)"
 
 
-async def test_a_salary_with_no_room_for_the_charges_keeps_payrolls_figure(
+async def test_a_salary_typed_with_room_for_12_percent_still_gets_payrolls_13(
     session: AsyncSession, hr_user: User, employee: Employee
 ) -> None:
-    """Typed by hand with 12% set aside: 13% would take the rows past the CTC."""
+    """Typed by hand with 12% set aside: payroll charges 13% all the same."""
     await _salary(session, hr_user, employee, amounts={**SPLIT, "SPECIAL": "4370"})
     pf = _employer_pf(await _take_home(session, hr_user, employee))
-    assert pf.monthly == Decimal("1440.00")
-    assert pf.basis == "12% of PF wages ₹12,000"
+    assert pf.monthly == Decimal("1560.00")
+    assert pf.basis == "13% of PF wages ₹12,000 (12% PF + 1% admin/EDLI)"
 
 
 async def test_a_different_ceiling_is_not_called_admin_and_edli(
     session: AsyncSession, hr_user: User, employee: Employee
 ) -> None:
-    """Basic 30,000: the structure keeps 13% of 25,000, payroll pays 12% of 15,000."""
+    """Basic 30,000: the structure keeps 13% of 25,000, payroll pays 13% of 15,000."""
     await _salary(
         session,
         hr_user,
@@ -230,6 +233,6 @@ async def test_a_different_ceiling_is_not_called_admin_and_edli(
     pf = _employer_pf(await _take_home(session, hr_user, employee))
     assert pf.monthly == Decimal("3250.00")
     assert pf.basis == (
-        "Kept in the CTC by the salary structure; payroll contributes ₹1,800 "
-        "(12% of PF wages ₹15,000)"
+        "Kept in the CTC by the salary structure; payroll contributes ₹1,950: "
+        "13% of PF wages ₹15,000 (12% PF + 1% admin/EDLI)"
     )

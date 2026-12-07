@@ -253,7 +253,7 @@ def _in_ctc_basis(in_ctc: EmployerPfInCtc, contributed: TakeHomeLineRead, rate: 
     amount = format_inr(contributed.monthly).removesuffix(".00")
     return (
         "Kept in the CTC by the salary structure; payroll contributes "
-        f"{amount} ({contributed.basis})"
+        f"{amount}: {contributed.basis}"
     )
 
 
@@ -315,8 +315,12 @@ def _readable(basis: str | None) -> str | None:
     """The engine's basis line as HR reads it: rupees grouped, "typed" said plainly."""
     if not basis:
         return None
-    if basis == "manual amount from the salary master":
+    typed = "manual amount from the salary master"
+    if basis == typed:
         return "Typed on the Salary master (MANUAL row)"
+    if basis.startswith(typed):
+        # A typed figure with more to say: "…, of which 115.00 admin/EDLI (1%)".
+        basis = "Typed on the Salary master (MANUAL row)" + basis.removeprefix(typed)
     text = _NUMBER.sub(lambda m: format_inr(m.group(1)).removesuffix(".00"), basis)
     return text[:1].upper() + text[1:]
 
