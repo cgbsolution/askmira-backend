@@ -207,7 +207,7 @@ async def my_visits(
     from_: date = Query(alias="from"),
     to: date = Query(),
 ) -> FieldVisitList:
-    """The caller's own visits between two dates (workspace time)."""
+    """The caller's own visits between two dates (workspace time), plus any still open."""
     return await visits.my_visits(session, user, start=from_, end=to)
 
 

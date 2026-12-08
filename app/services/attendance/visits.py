@@ -305,11 +305,22 @@ def _list(rows: list[FieldVisitRead]) -> FieldVisitList:
 
 
 async def my_visits(session: AsyncSession, user: User, *, start: date, end: date) -> FieldVisitList:
+    """The caller's visits between two dates, plus the one still open, however old.
+
+    The screens ask for yesterday and today. A visit left open longer (found
+    2026-12-08: a visit in on 1 Dec, never closed) used to drop out of that
+    window, so the screen offered Visit in, which the server refused because
+    of that open visit, and there was no Visit out to press. The open visit
+    now always comes back, first, so Visit out is always on screen.
+    """
     employee_id = user.employee_id
     if employee_id is None:
         raise _not_linked()
     check_range(start, end)
     visits = await visits_between(session, user, start=start, end=end, employee_ids=[employee_id])
+    current = await open_visit(session, user)
+    if current is not None and all(v.id != current.id for v in visits):
+        visits.insert(0, current)
     return _list(await _read(session, user, visits))
 
 

@@ -421,6 +421,43 @@ async def test_who_sees_which_visits_and_selfies(client, session, tenant, geocod
     assert too_long.status_code == 422
 
 
+async def test_a_visit_left_open_for_days_still_offers_visit_out(client, session, tenant):
+    """Found live 2026-12-08: a visit in on 1 Dec was never closed. The screens
+    ask for yesterday and today only, so they showed Visit in (refused: "already
+    on a visit") and no Visit out. The open visit must come back whatever the dates."""
+    _, _, seller, _ = await _team(session, tenant)
+    old = (
+        await client.post(f"{API}/visits", json=_visit_in(name="PB Health"), headers=bearer(seller))
+    ).json()
+    await session.execute(
+        update(FieldVisit)
+        .where(FieldVisit.id == uuid.UUID(old["id"]))
+        .values(started_at=datetime.now(UTC) - timedelta(days=7))
+    )
+    await session.commit()
+    today = datetime.now(UTC).date()
+    span = {"from": (today - timedelta(days=1)).isoformat(), "to": today.isoformat()}
+
+    mine = (await client.get(f"{API}/visits/mine", params=span, headers=bearer(seller))).json()
+    assert [(v["client_name"], v["ended_at"]) for v in mine["visits"]] == [("PB Health", None)]
+
+    refused = await client.post(f"{API}/visits", json=_visit_in(), headers=bearer(seller))
+    assert refused.status_code == 409
+    assert "PB Health" in refused.json()["detail"]
+
+    closed = await client.post(
+        f"{API}/visits/{old['id']}/end", json=_visit_out(), headers=bearer(seller)
+    )
+    assert closed.status_code == 200, closed.text
+    # Closed and older than the dates asked for: no longer listed; a new visit is taken.
+    mine = (await client.get(f"{API}/visits/mine", params=span, headers=bearer(seller))).json()
+    assert mine["visits"] == []
+    fresh = await client.post(f"{API}/visits", json=_visit_in(), headers=bearer(seller))
+    assert fresh.status_code == 201, fresh.text
+    mine = (await client.get(f"{API}/visits/mine", params=span, headers=bearer(seller))).json()
+    assert [v["client_name"] for v in mine["visits"]] == ["Tata Motors, Pimpri"]
+
+
 async def test_visits_stay_inside_their_workspace(client, session, tenant, other_tenant):
     _, _, seller, _ = await _team(session, tenant)
     visit = (
