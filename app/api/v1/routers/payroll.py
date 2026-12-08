@@ -38,6 +38,7 @@ from app.schemas.payroll_run import (
     RunMarkPaid,
     RunOrigin,
     VarianceAcknowledge,
+    VarianceBulkAcknowledge,
 )
 from app.services.connections import zoho_books
 from app.services.payroll import challan_files as challan_service
@@ -300,6 +301,21 @@ async def compute_run(
 ) -> PayrollRunRead:
     """Compute every payslip. Refuses an unlocked attendance period."""
     run = await run_service.compute_run(session, user, run_id, request=request)
+    return await payslip_service.run_read(session, user, run)
+
+
+@router.post("/runs/{run_id}/variances/acknowledge", response_model=PayrollRunRead)
+async def acknowledge_variances(
+    run_id: uuid.UUID,
+    payload: VarianceBulkAcknowledge,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> PayrollRunRead:
+    """Acknowledge several variances with one note. Already-acknowledged ones keep theirs."""
+    run = await run_service.acknowledge_many_variances(
+        session, user, run_id, payload.employee_ids, note=payload.note, request=request
+    )
     return await payslip_service.run_read(session, user, run)
 
 

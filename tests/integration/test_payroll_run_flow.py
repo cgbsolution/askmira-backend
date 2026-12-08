@@ -631,6 +631,92 @@ async def test_variances_must_each_be_acknowledged_and_inputs_paid_once(
     assert Decimal(str(meera_may.tds)) == Decimal("15000.00")
 
 
+async def test_several_variances_are_acknowledged_together_with_one_note(
+    session: AsyncSession, org, other_hr_user: User
+) -> None:
+    await _approved_rules(session, org)
+    session.add(_lock(org["tenant"], org["maker"], 2026, 4))
+    session.add(_lock(org["tenant"], org["maker"], 2026, 5))
+    await session.commit()
+    april = await _open_run(session, org, 4)
+    await run_service.compute_run(session, org["maker"], april.id)
+    await run_service.approve_run(session, org["checker"], april.id)
+
+    # May: a raise for both, so both are flagged.
+    for person in (org["meera_emp"], org["ravi_emp"]):
+        await salary_service.assign_salary(
+            session,
+            org["maker"],
+            person.id,
+            EmployeeSalaryCreate(
+                structure_id=org["structure"].id,
+                ctc_annual=Decimal("1800000"),
+                effective_from=date(2026, 5, 1),
+                revision_reason="Annual increment",
+            ),
+        )
+    may = await _open_run(session, org, 5)
+    computed = await run_service.compute_run(session, org["maker"], may.id)
+    assert sorted(flag["employee_code"] for flag in computed.variance_flags) == ["MEERA", "RAVI"]
+    meera_id, ravi_id = org["meera_emp"].id, org["ravi_emp"].id
+    run_id, maker_employee_id = may.id, org["maker"].employee_id
+
+    async def _refused(user: User, ids, note: str) -> HTTPException:
+        with pytest.raises(HTTPException) as exc:
+            await run_service.acknowledge_many_variances(session, user, run_id, ids, note=note)
+        # The refusal is rolled back, which expires everything loaded.
+        await session.rollback()
+        for loaded in (org["checker"], other_hr_user):
+            await session.refresh(loaded)
+        return exc.value
+
+    # An id that is not flagged on this run: nothing is recorded, not even the good one.
+    refused = await _refused(org["checker"], [meera_id, maker_employee_id], "Increment")
+    assert refused.status_code == 404
+    assert "1 of the picked" in refused.detail
+    assert (await _refused(org["checker"], [], "Increment")).status_code == 422
+    assert (await _refused(org["checker"], [meera_id, ravi_id], "   ")).status_code == 422
+    # Another workspace cannot see the run at all.
+    assert (await _refused(other_hr_user, [meera_id, ravi_id], "Increment")).status_code == 404
+    run = await session.get(PayrollRun, run_id)
+    await session.refresh(run)
+    assert not any(flag.get("acknowledged") for flag in run.variance_flags)
+
+    # Meera explained on her own first; the bulk note does not overwrite hers.
+    await run_service.acknowledge_variance(
+        session, org["checker"], run_id, meera_id, note="Promotion effective May"
+    )
+    done = await run_service.acknowledge_many_variances(
+        session, org["checker"], run_id, [meera_id, ravi_id, ravi_id], note="  Annual increment  "
+    )
+    notes = {flag["employee_code"]: flag["note"] for flag in done.variance_flags}
+    assert notes == {"MEERA": "Promotion effective May", "RAVI": "Annual increment"}
+    assert all(flag["acknowledged"] for flag in done.variance_flags)
+    assert all(
+        flag["acknowledged_by_user_id"] == str(org["checker"].id) for flag in done.variance_flags
+    )
+
+    # One audit row per payslip acknowledged, in the trail as if done one by one.
+    rows = (
+        await session.scalars(
+            select(AuditLog).where(
+                AuditLog.entity_id == run_id, AuditLog.entity_type == "payroll_run"
+            )
+        )
+    ).all()
+    acknowledged = [
+        row.changes for row in rows if row.changes.get("step") == "acknowledge_variance"
+    ]
+    assert sorted(change["employee_code"] for change in acknowledged) == ["MEERA", "RAVI"]
+    assert next(c for c in acknowledged if c["employee_code"] == "RAVI")["bulk_count"] == 1
+
+    approved = await run_service.approve_run(session, org["checker"], run_id)
+    assert approved.status is PayrollRunStatus.APPROVED
+    # Nothing more to acknowledge on an approved run.
+    refused = await _refused(org["checker"], [meera_id, ravi_id], "Late note")
+    assert refused.status_code == 409
+
+
 async def test_no_approved_tds_rule_set_blocks_approval(session: AsyncSession, org) -> None:
     await _approved_rules(session, org, tds=False)
     session.add(_lock(org["tenant"], org["maker"], 2026, 4))

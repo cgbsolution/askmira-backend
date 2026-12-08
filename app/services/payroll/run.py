@@ -1376,6 +1376,27 @@ async def acknowledge_variance(
     request: Request | None = None,
 ) -> PayrollRun:
     """Record that a flagged swing in someone's net pay was looked at, and why it is right."""
+    return await acknowledge_many_variances(
+        session, user, run_id, [employee_id], note=note, request=request
+    )
+
+
+async def acknowledge_many_variances(
+    session: AsyncSession,
+    user: User,
+    run_id: uuid.UUID,
+    employee_ids: list[uuid.UUID],
+    *,
+    note: str,
+    request: Request | None = None,
+) -> PayrollRun:
+    """Acknowledge several flagged payslips at once, with one note for all of them.
+
+    Each flag still carries the note, who acknowledged it and when, and each
+    gets its own audit row, so the trail per employee is the same as one at a
+    time. Every id must be a flag on this run, or nothing is recorded. Flags
+    already acknowledged keep their own note.
+    """
     run = await get_run(session, user, run_id)
     refuse_if_imported(
         run,
@@ -1393,50 +1414,69 @@ async def acknowledge_variance(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Say why this payslip is correct.",
         )
-
-    flags = [dict(flag) for flag in (run.variance_flags or [])]
-    target = next((f for f in flags if f.get("employee_id") == str(employee_id)), None)
-    if target is None:
+    wanted = list(dict.fromkeys(str(employee_id) for employee_id in employee_ids))
+    if not wanted:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="This run has no variance flag for that employee.",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Pick at least one variance to acknowledge.",
         )
 
-    now = datetime.now(UTC)
-    target.update(
-        {
-            "acknowledged": True,
-            "acknowledged_by_user_id": str(user.id),
-            "acknowledged_at": now.isoformat(),
-            "note": note,
-        }
-    )
+    flags = [dict(flag) for flag in (run.variance_flags or [])]
+    by_employee = {flag.get("employee_id"): flag for flag in flags}
+    missing = [employee_id for employee_id in wanted if employee_id not in by_employee]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                "This run has no variance flag for that employee."
+                if len(wanted) == 1
+                else f"{len(missing)} of the picked employee(s) have no variance flag on this "
+                "run. Reload the run and try again."
+            ),
+        )
+
+    now = datetime.now(UTC).isoformat()
+    targets = [by_employee[employee_id] for employee_id in wanted]
+    if len(targets) > 1:
+        # A bulk acknowledgement leaves one that was already explained alone.
+        targets = [target for target in targets if not target.get("acknowledged")]
+    for target in targets:
+        target.update(
+            {
+                "acknowledged": True,
+                "acknowledged_by_user_id": str(user.id),
+                "acknowledged_at": now,
+                "note": note,
+            }
+        )
     # A new list, so the JSONB column is seen as changed.
     run.variance_flags = flags
 
-    await audit.record(
-        session,
-        tenant_id=user.tenant_id,
-        action=AuditAction.UPDATE,
-        entity_type="payroll_run",
-        entity_id=run.id,
-        actor=user,
-        changes={
-            "step": "acknowledge_variance",
-            "employee_code": target.get("employee_code"),
-            "previous_net": target.get("previous_net"),
-            "current_net": target.get("current_net"),
-            "note": note,
-        },
-        summary=(
-            f"Acknowledged a {target.get('change_percent')}% net pay change for "
-            f"{target.get('employee_code')}"
-            if target.get("change_percent") is not None
-            else f"Acknowledged deductions above the legal ceiling for "
-            f"{target.get('employee_code')}"
-        ),
-        request=request,
-    )
+    for target in targets:
+        await audit.record(
+            session,
+            tenant_id=user.tenant_id,
+            action=AuditAction.UPDATE,
+            entity_type="payroll_run",
+            entity_id=run.id,
+            actor=user,
+            changes={
+                "step": "acknowledge_variance",
+                "employee_code": target.get("employee_code"),
+                "previous_net": target.get("previous_net"),
+                "current_net": target.get("current_net"),
+                "note": note,
+                **({"bulk_count": len(targets)} if len(wanted) > 1 else {}),
+            },
+            summary=(
+                f"Acknowledged a {target.get('change_percent')}% net pay change for "
+                f"{target.get('employee_code')}"
+                if target.get("change_percent") is not None
+                else f"Acknowledged deductions above the legal ceiling for "
+                f"{target.get('employee_code')}"
+            ),
+            request=request,
+        )
     await session.commit()
     await session.refresh(run)
     return run
@@ -1456,8 +1496,9 @@ async def approve_run(
 ) -> PayrollRun:
     """Sign off a computed run.
 
-    Every variance flag must have been acknowledged individually, with a note
-    (`acknowledge_variance`). A 20% swing in someone's net pay is either a real
+    Every variance flag must have been acknowledged with a note
+    (`acknowledge_variance`, or `acknowledge_many_variances` for several with one
+    shared note). A 20% swing in someone's net pay is either a real
     change HR knows about or a mistake; either way somebody says which before
     money moves. `acknowledge_variances` is kept for existing callers and does
     not approve past an unacknowledged flag.

@@ -72,6 +72,12 @@ class VarianceAcknowledge(BaseModel):
         return stripped
 
 
+class VarianceBulkAcknowledge(VarianceAcknowledge):
+    """One note for several flagged payslips on the same run."""
+
+    employee_ids: list[uuid.UUID] = Field(min_length=1, max_length=5000)
+
+
 class RunCancel(BaseModel):
     reason: str = Field(min_length=3, max_length=500)
 
