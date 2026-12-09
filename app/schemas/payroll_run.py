@@ -82,6 +82,11 @@ class RunCancel(BaseModel):
     reason: str = Field(min_length=3, max_length=500)
 
 
+class RunUnlock(BaseModel):
+    #: Why the locked run is being reopened. On the run and in the audit log.
+    reason: str = Field(min_length=3, max_length=1000)
+
+
 class RunMarkPaid(BaseModel):
     payment_date: date | None = None
 
@@ -207,6 +212,17 @@ class PayrollRunRead(BaseModel):
 
     # False when the caller computed this run: maker-checker.
     caller_may_approve: bool
+
+    #: The last time an admin reopened this run after it was locked, and why.
+    unlocked_at: datetime | None = None
+    unlocked_by_name: str | None = None
+    unlock_reason: str | None = None
+    unlock_count: int = 0
+    #: Whether the caller is an admin, who alone may unlock a locked run.
+    caller_may_unlock: bool = False
+    #: On a single locked run: why it cannot be unlocked; empty when it can.
+    #: Not worked out for lists of runs, nor for a run that is not locked.
+    unlock_blockers: list[str] = Field(default_factory=list)
 
     origin: RunOrigin = "computed"
     import_summary: RunImportSummaryRead | None = None

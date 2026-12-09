@@ -8,10 +8,13 @@ which the PDF renderer turns into byte-identical output.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import logging
+import sys
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from html import escape as html_escape
 from typing import Any
@@ -85,6 +88,8 @@ from app.services.documents.signature import SignatureError, get_provider
 from app.services.notifications.dispatch import notify, register_event
 from app.services.payroll.service import active_salary_on
 from app.services.storage import StorageError, get_storage
+
+logger = logging.getLogger(__name__)
 
 #: Letters an employee may open and acknowledge in the portal. A letter still
 #: held for approval has not been issued to anybody yet; a revoked one has
@@ -1551,7 +1556,15 @@ async def issue_bulk(
     as_of: date | None = None,
     request: Request | None = None,
 ) -> BulkLetterJob:
-    """Issue one template to many employees.
+    """Start issuing one template to many employees, and answer at once.
+
+    Each letter takes about a second (merge, PDF, storage), so 200 appraisal
+    letters took minutes inside the request and a big batch outran the
+    portal's 300 s gateway: HR was told "timed out" while letters kept being
+    made. The job is answered as soon as it exists and the letters are made in
+    the background, the job filling in as each one lands; the dialog follows
+    it (`get_bulk_job`). Inside the test suite they are made before this
+    returns, on the caller's session.
 
     Each letter commits on its own. A batch of 200 where employee 137 has no
     salary assigned should produce 199 letters and one reported failure, not
@@ -1566,61 +1579,134 @@ async def issue_bulk(
         requested_by_user_id=user.id,
         total=len(employee_ids),
         status="running",
+        results=[],
         started_at=datetime.now(UTC),
     )
     session.add(job)
     await session.commit()
-    # Hold ids and scalars, not ORM objects. A failed letter below calls
-    # rollback(), which expires every instance in this session — touching
-    # `job.id` or `user.tenant_id` afterwards would trigger a lazy refresh, and
-    # a refresh that lands mid-flush raises MissingGreenlet.
-    job_id = job.id
-    tenant_id = user.tenant_id
-    actor_user_id = user.id
+    work = {
+        "tenant_id": user.tenant_id,
+        "job_id": job.id,
+        "actor_user_id": user.id,
+        "template_id": template_id,
+        "employee_ids": list(employee_ids),
+        "manual_values": manual_values,
+        "as_of": as_of,
+        "request": request,
+    }
+    if _make_letters_now_by_default():
+        await make_bulk_letters(session, **work)
+        job = await session.get(BulkLetterJob, work["job_id"])
+        await session.refresh(job)
+        return job
+    _spawn_bulk(work)
+    return job
+
+
+#: A running job that has not moved for this long has stopped: its server
+#: restarted mid-batch. Every letter moves it, and none takes minutes.
+BULK_STALLED_AFTER = timedelta(minutes=5)
+#: Background bulk runs of this process, so none is garbage-collected mid-way.
+_BULK_TASKS: set[asyncio.Task] = set()
+
+
+def _make_letters_now_by_default() -> bool:
+    return "pytest" in sys.modules
+
+
+def _bulk_session_factory():
+    from app.db.session import get_session_factory
+
+    return get_session_factory()
+
+
+def _spawn_bulk(work: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with _bulk_session_factory()() as session:
+            try:
+                await make_bulk_letters(session, **work)
+            except Exception:
+                logger.exception("Bulk letter job %s stopped", work["job_id"])
+
+    task = asyncio.get_running_loop().create_task(run(), name=f"bulk-letters-{work['job_id']}")
+    _BULK_TASKS.add(task)
+    task.add_done_callback(_BULK_TASKS.discard)
+
+
+async def wait_for_bulk_letters() -> None:
+    """Tests: let every background bulk run of this event loop finish."""
+    loop = asyncio.get_running_loop()
+    while running := [t for t in _BULK_TASKS if t.get_loop() is loop and not t.done()]:
+        await asyncio.gather(*running, return_exceptions=True)
+
+
+async def make_bulk_letters(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    job_id: uuid.UUID,
+    actor_user_id: uuid.UUID,
+    template_id: uuid.UUID,
+    employee_ids: list[uuid.UUID],
+    manual_values: dict | None,
+    as_of: date | None,
+    request: Request | None,
+) -> None:
+    """Make a bulk job's letters, one by one, saving the job after each."""
+    # Hold ids and scalars, not ORM objects: a failed letter rolls back, which
+    # expires every instance in the session.
+    actor = await session.get(User, actor_user_id)
+    if actor is None or actor.tenant_id != tenant_id:
+        job = await session.get(BulkLetterJob, job_id)
+        job.status = "failed"
+        job.completed_at = datetime.now(UTC)
+        await session.commit()
+        return
 
     results: list[dict] = []
     succeeded = 0
     failed = 0
-
     for employee_id in employee_ids:
         try:
             letter = await issue_letter(
                 session,
-                user,
+                actor,
                 employee_id=employee_id,
                 template_id=template_id,
                 manual_values=manual_values,
                 as_of=as_of,
                 request=request,
             )
-            results.append(
-                {
-                    "employee_id": str(employee_id),
-                    "reference_number": letter.reference_number,
-                    "error": None,
-                }
-            )
+            outcome = {
+                "employee_id": str(employee_id),
+                "reference_number": letter.reference_number,
+                "error": None,
+            }
             succeeded += 1
-        except HTTPException as exc:
-            await session.rollback()
-            results.append(
-                {"employee_id": str(employee_id), "reference_number": None, "error": exc.detail}
-            )
-            failed += 1
         except Exception as exc:
             await session.rollback()
-            results.append(
-                {"employee_id": str(employee_id), "reference_number": None, "error": str(exc)}
-            )
+            # The rollback expired the actor too. Without this, every letter
+            # after the first failure failed as well, on "greenlet_spawn has
+            # not been called" when the next one read the expired actor.
+            await session.refresh(actor)
+            if not isinstance(exc, HTTPException):
+                logger.warning("Bulk letter for %s failed", employee_id, exc_info=True)
+            outcome = {
+                "employee_id": str(employee_id),
+                "reference_number": None,
+                "error": exc.detail if isinstance(exc, HTTPException) else str(exc),
+            }
             failed += 1
+        results.append(outcome)
+        job = await session.get(BulkLetterJob, job_id)
+        job.results = list(results)
+        job.succeeded = succeeded
+        job.failed = failed
+        await session.commit()
 
     job = await session.get(BulkLetterJob, job_id)
-    job.results = results
-    job.succeeded = succeeded
-    job.failed = failed
     job.status = "completed"
     job.completed_at = datetime.now(UTC)
-
     await audit.record(
         session,
         tenant_id=tenant_id,
@@ -1633,7 +1719,19 @@ async def issue_bulk(
         request=request,
     )
     await session.commit()
-    await session.refresh(job)
+
+
+async def get_bulk_job(session: AsyncSession, user: User, job_id: uuid.UUID) -> BulkLetterJob:
+    """A bulk job as it stands. One that has stopped moving reads as "stopped"."""
+    permissions.require_hr(user, detail="Only HR issues letters in bulk.")
+    job = await session.scalar(
+        tenant_scoped(select(BulkLetterJob).where(BulkLetterJob.id == job_id), BulkLetterJob, user)
+    )
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bulk job not found")
+    if job.status == "running" and job.updated_at < datetime.now(UTC) - BULK_STALLED_AFTER:
+        session.expunge(job)
+        job.status = "stopped"
     return job
 
 

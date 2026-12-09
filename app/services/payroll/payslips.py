@@ -41,7 +41,7 @@ from app.models.payroll import (
 )
 from app.models.tenant import Tenant
 from app.models.timesheets import Project
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.payroll_run import (
     InputNoticeRead,
     InputSourceRead,
@@ -221,6 +221,7 @@ async def run_reads(
             run.published_by_user_id,
             run.paid_by_user_id,
             run.cancelled_by_user_id,
+            run.unlocked_by_user_id,
             _uuid_or_none((run.import_details or {}).get("imported_by_user_id")),
         }
         for flag in run.variance_flags or []:
@@ -308,6 +309,11 @@ async def run_reads(
                 reason=run.reason,
                 # Nobody approves an imported month: it was locked on import.
                 caller_may_approve=run.computed_by_user_id != user.id and not is_imported(run),
+                unlocked_at=run.unlocked_at,
+                unlocked_by_name=names.get(run.unlocked_by_user_id),  # type: ignore[arg-type]
+                unlock_reason=run.unlock_reason,
+                unlock_count=run.unlock_count or 0,
+                caller_may_unlock=user.role is UserRole.ADMIN and not is_imported(run),
                 origin=run.origin,
                 import_summary=run_import_summary(run, names),
             )
@@ -316,7 +322,12 @@ async def run_reads(
 
 
 async def run_read(session: AsyncSession, user: User, run: PayrollRun) -> PayrollRunRead:
-    return (await run_reads(session, user, [run]))[0]
+    read = (await run_reads(session, user, [run]))[0]
+    if run.status is PayrollRunStatus.APPROVED and read.caller_may_unlock:
+        from app.services.payroll.unlock import unlock_blockers
+
+        read.unlock_blockers = await unlock_blockers(session, user, run)
+    return read
 
 
 # ── Register ────────────────────────────────────────────────────────────────

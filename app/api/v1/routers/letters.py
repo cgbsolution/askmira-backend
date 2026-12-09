@@ -222,7 +222,10 @@ async def issue(
 async def issue_bulk(
     payload: BulkIssueRequest, user: CurrentUser, session: DbSession, request: Request
 ) -> BulkJobRead:
-    """Issue one template to many employees, with per-employee outcomes."""
+    """Start issuing one template to many employees; answered before the letters are made.
+
+    Follow the job at `GET /letters/bulk-jobs/{id}` for per-employee outcomes.
+    """
     job = await letter_service.issue_bulk(
         session,
         user,
@@ -233,6 +236,12 @@ async def issue_bulk(
         request=request,
     )
     return BulkJobRead.model_validate(job)
+
+
+@router.get("/letters/bulk-jobs/{job_id}", response_model=BulkJobRead, dependencies=HR_ONLY)
+async def get_bulk_job(job_id: uuid.UUID, user: CurrentUser, session: DbSession) -> BulkJobRead:
+    """A bulk letter job as it stands: running, completed, or stopped mid-way."""
+    return BulkJobRead.model_validate(await letter_service.get_bulk_job(session, user, job_id))
 
 
 @router.get("/letters", response_model=list[LetterRead])

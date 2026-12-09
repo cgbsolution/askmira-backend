@@ -765,9 +765,12 @@ JOBS: tuple[Job, ...] = (
     ),
     Job(
         key="notifications.process_due",
-        name="Deferred and retried notifications",
-        description="Sends notifications held by quiet hours and retries transient failures.",
-        cadence=Cadence.every(minutes=5),
+        name="Queued, deferred and retried notifications",
+        description=(
+            "Sends emails and messages still queued (normally sent the moment they are raised), "
+            "those held by quiet hours, and retries of transient failures."
+        ),
+        cadence=Cadence.every(minutes=1),
         handler=_notifications_due,
         source="app.services.notifications.dispatch.process_due_notifications",
     ),

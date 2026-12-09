@@ -204,11 +204,19 @@ def refuse_if_imported(run: PayrollRun, *, cannot_be: str, why: str) -> None:
         )
 
 
-async def get_run(session: AsyncSession, user: User, run_id: uuid.UUID) -> PayrollRun:
-    """A run in the caller's tenant, or a 404 — never a 403 that confirms it exists."""
-    run = await session.scalar(
-        tenant_scoped(select(PayrollRun).where(PayrollRun.id == run_id), PayrollRun, user)
-    )
+async def get_run(
+    session: AsyncSession, user: User, run_id: uuid.UUID, *, for_update: bool = False
+) -> PayrollRun:
+    """A run in the caller's tenant, or a 404 — never a 403 that confirms it exists.
+
+    `for_update` locks the row until the transaction ends, for a step that must
+    happen once: a second click arriving meanwhile waits, then reads the run as
+    the first left it (published, paid) and is refused.
+    """
+    stmt = tenant_scoped(select(PayrollRun).where(PayrollRun.id == run_id), PayrollRun, user)
+    if for_update:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    run = await session.scalar(stmt)
     if run is None:
         raise _not_found()
     return run
@@ -1908,8 +1916,12 @@ async def publish_run(
     *,
     request: Request | None = None,
 ) -> PayrollRun:
-    """Release an approved run's payslips to the employees, and tell them."""
-    run = await get_run(session, user, run_id)
+    """Release an approved run's payslips to the employees, and tell them.
+
+    Returns as soon as the payslips are released: the emails go out in the
+    background after the commit, so HR is not kept waiting on the mail relay.
+    """
+    run = await get_run(session, user, run_id, for_update=True)
     refuse_if_imported(
         run,
         cannot_be="published again",
@@ -1994,7 +2006,7 @@ async def mark_paid(
     request: Request | None = None,
 ) -> PayrollRun:
     """Record that the money moved. A paid run is locked for good."""
-    run = await get_run(session, user, run_id)
+    run = await get_run(session, user, run_id, for_update=True)
     refuse_if_imported(
         run,
         cannot_be="marked paid",

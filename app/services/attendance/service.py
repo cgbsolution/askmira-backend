@@ -1810,7 +1810,7 @@ async def decide_regularisation(
     note: str | None = None,
     request: Request | None = None,
     commit: bool = True,
-    deliver: bool = True,
+    deliver: bool | None = None,
 ) -> AttendanceRegularisation:
     """Approve or reject; an approval recomputes the day in the same transaction.
 
@@ -1821,7 +1821,7 @@ async def decide_regularisation(
     it would change a paid day, and that needs the audited unlock first.
 
     `commit=False` leaves the commit to a caller deciding several, and
-    `deliver=False` queues the notices instead of sending them before returning.
+    `deliver` is passed to `notify` (left out, the notices go in the background).
     """
     from app.services.approvals import rules, waiting
     from app.services.leave import engine as chain_engine

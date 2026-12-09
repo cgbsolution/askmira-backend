@@ -37,6 +37,7 @@ from app.schemas.payroll_run import (
     RunCancel,
     RunMarkPaid,
     RunOrigin,
+    RunUnlock,
     VarianceAcknowledge,
     VarianceBulkAcknowledge,
 )
@@ -48,6 +49,7 @@ from app.services.payroll import payslips as payslip_service
 from app.services.payroll import register_xlsx as register_xlsx_service
 from app.services.payroll import rule_sets as rule_set_service
 from app.services.payroll import run as run_service
+from app.services.payroll import unlock as unlock_service
 from app.services.payroll.inputs import PROVIDER_KEYS
 
 PAYROLL_ROLES = (UserRole.ADMIN, UserRole.SUB_ADMIN)
@@ -344,6 +346,31 @@ async def approve_run(
         user,
         run_id,
         confirm=confirmation(session, user, "payroll.run_approve"),
+        request=request,
+    )
+    return await payslip_service.run_read(session, user, run)
+
+
+@router.post("/runs/{run_id}/unlock", response_model=PayrollRunRead, dependencies=ADMIN_ONLY)
+async def unlock_run(
+    run_id: uuid.UUID,
+    payload: RunUnlock,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> PayrollRunRead:
+    """Reopen a locked run, with a reason and fresh proof of identity. Admins only.
+
+    Everything approval marked paid is due again, so the run can be recomputed,
+    deleted or approved again. Refused once payslips, money, the books or a
+    return have gone out on its figures.
+    """
+    run = await unlock_service.unlock_run(
+        session,
+        user,
+        run_id,
+        reason=payload.reason,
+        confirm=confirmation(session, user, "payroll.run_unlock"),
         request=request,
     )
     return await payslip_service.run_read(session, user, run)

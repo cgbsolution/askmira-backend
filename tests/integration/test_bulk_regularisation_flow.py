@@ -37,7 +37,7 @@ from app.models.attendance import (
     RegularisationStatus,
 )
 from app.models.audit import AuditAction, AuditLog
-from app.models.notifications import Notification, NotificationStatus
+from app.models.notifications import Channel, Notification, NotificationStatus
 from app.models.user import UserRole
 from app.services.approvals import rules
 from app.services.attendance import review
@@ -194,9 +194,15 @@ async def test_people_are_told_by_the_delivery_job_not_while_the_approver_waits(
     async with api_session() as check:
         told = await _told(check, org["asha_user"])
     assert told
+    assert any(notice.channel is not Channel.IN_APP for notice in told)
     for notice in told:
         assert "Apply for leave" in notice.rendered_body
-        # Waiting with a time to go (or held by the company's quiet hours): never already sent.
+        if notice.channel is Channel.IN_APP:
+            # Our own table, nothing to wait on: in the bell with the decision.
+            assert notice.status is NotificationStatus.DELIVERED
+            continue
+        # Email and the rest wait with a time to go (or are held by the
+        # company's quiet hours): never sent while the approver waits.
         assert notice.status in (NotificationStatus.QUEUED, NotificationStatus.DEFERRED)
         assert notice.next_attempt_at is not None
 

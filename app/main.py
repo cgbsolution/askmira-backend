@@ -154,6 +154,56 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+class SlowRequestLogMiddleware:
+    """One warning line for every request that took longer than it should.
+
+    The portal's proxy gives a request 60 s and the browser 30 s before the
+    person is told it timed out, while the server may carry on and finish. A
+    line here names the route, so the next slow screen is found from the log
+    rather than from a customer. The route's template is logged, never the
+    path: some paths carry a no-login token.
+
+    Pure ASGI, like the headers middleware, so streams are not buffered; the
+    server-sent notification stream is long by design and left out.
+    """
+
+    THRESHOLD_SECONDS = 10.0
+    STREAMS = ("/api/v1/notifications/stream",)
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("path", "").startswith(self.STREAMS):
+            await self.app(scope, receive, send)
+            return
+        import time
+
+        started = time.monotonic()
+        status_code = 0
+
+        async def send_and_note(message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message.get("status", 0)
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_and_note)
+        finally:
+            seconds = time.monotonic() - started
+            if seconds >= self.THRESHOLD_SECONDS:
+                route = scope.get("route")
+                logging.getLogger("askmira.slow").warning(
+                    "Slow request: %s %s took %.1f s (status %s)",
+                    scope.get("method", "?"),
+                    getattr(route, "path", None) or "(no route)",
+                    seconds,
+                    status_code or "none",
+                )
+
+
+app.add_middleware(SlowRequestLogMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,

@@ -598,6 +598,17 @@ class PayrollRun(Base, UUIDMixin, TenantMixin, TimestampMixin):
         PgUUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     cancel_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: The last time an admin took a locked run back to "computed, not locked",
+    #: who did and why (`app.services.payroll.unlock`). Kept after it is locked
+    #: again, so the unlock is as visible as the lock; the audit log has each one.
+    unlocked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    unlocked_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    unlock_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    unlock_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
     # What the input providers (loans, reimbursements, arrears, …) said about
     # this run that is not a line on anybody's payslip: a source that is not
     # available yet, or an item left unprocessed and why. Informational — a

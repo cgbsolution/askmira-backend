@@ -14,8 +14,13 @@ The pipeline, in order:
   5. Create the Notification row, then dispatch
   6. Record the status transition
 
-Two things this deliberately does *not* do:
+Three things this deliberately does *not* do:
 
+- It does not make the person who acted wait for delivery. The in-app notice
+  is written in their transaction; email, WhatsApp, push and chat are queued
+  and sent in the background the moment that transaction commits. On live each
+  email took 3 to 8 s, so publishing 58 payslips kept HR's screen waiting 3.5
+  minutes and the browser reported a time-out for something that worked.
 - It does not let one channel's failure affect another. Each channel is
   dispatched independently, and a WhatsApp outage leaves the email delivered.
 - It does not fail the whole call because one recipient is misconfigured. A
@@ -25,6 +30,7 @@ Two things this deliberately does *not* do:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -32,8 +38,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.crypto import decrypt_secret
@@ -71,6 +78,7 @@ from app.services.notifications.adapters import (
     SmtpEmailAdapter,
     TransientFailure,
     WhatsAppCloudAdapter,
+    _under_test_suite,
 )
 
 __all__ = [
@@ -79,6 +87,7 @@ __all__ = [
     "URGENT_EVENT_KEYS",
     "DispatchOutcome",
     "NotificationError",
+    "deliver_soon",
     "email_adapter_for",
     "email_relay",
     "email_wording",
@@ -669,7 +678,7 @@ async def notify(
     locale: str = "en-IN",
     commit: bool = True,
     approval: Any = None,
-    deliver: bool = True,
+    deliver: bool | None = None,
 ) -> DispatchOutcome:
     """Raise a notification event.
 
@@ -679,10 +688,15 @@ async def notify(
     `approval` (an `email_actions.ApprovalRef`) marks a request waiting on the
     recipients: their email then carries Approve and Reject buttons.
 
-    `deliver=False` queues the messages for the delivery job instead of sending
-    them now: for a caller raising many at once, whose request must not wait on
-    a mail relay for each one.
+    `deliver` is when the messages leave. Left out, nothing waits on a mail
+    relay, WhatsApp or a phone: the in-app notice is written now and the rest
+    is queued, then sent in the background as soon as the caller's transaction
+    commits (and never, if it rolls back). `deliver=True` sends where it is
+    raised, for a caller that must report what became of one message (a new
+    login's welcome email). `deliver=False` always queues.
     """
+    if deliver is None:
+        deliver = _send_now_by_default()
     payload = dict(payload or {})
     if approval is not None:
         payload["_approval"] = approval.as_payload()
@@ -691,6 +705,7 @@ async def notify(
     urgent = event_key in URGENT_EVENT_KEYS
     now = datetime.now(UTC)
     apps = await chat_apps_on(session, tenant_id)
+    queued_any = False
 
     for user_id in recipient_user_ids:
         user = await session.get(User, user_id)
@@ -775,9 +790,11 @@ async def notify(
             session.add(notification)
             await session.flush()
             outcome.queued += 1
-            if not deliver:
-                # Due now: `process_due_notifications` sends it on its next run.
+            if not deliver and channel not in LOCAL_CHANNELS:
+                # Due now: sent in the background once this transaction
+                # commits, or by the delivery job if that start is lost.
                 notification.next_attempt_at = now
+                queued_any = True
                 continue
 
             # Each channel dispatches on its own. A failure here is recorded on
@@ -789,9 +806,122 @@ async def notify(
             else:
                 outcome.failed += 1
 
+    if queued_any:
+        deliver_after_commit(session, tenant_id)
     if commit:
         await session.commit()
     return outcome
+
+
+# ── Background delivery ─────────────────────────────────────────────────────
+
+#: Channels whose "send" is a write to our own database: delivered inside the
+#: transaction that raises them, so the bell updates with the action itself.
+LOCAL_CHANNELS: frozenset[Channel] = frozenset({Channel.IN_APP})
+
+#: How long a delivery pass holds the rows it took. Another pass (another
+#: worker, the scheduler) skips them meanwhile; one that died mid-way leaves
+#: them due again when this runs out.
+CLAIM_LEASE = timedelta(minutes=10)
+
+#: The most rows one pass takes; the pass after it takes the rest.
+CLAIM_BATCH = 500
+
+_AFTER_COMMIT_KEY = "askmira.notifications.deliver_after_commit"
+
+#: One background delivery per tenant per process, and whether a commit
+#: arrived while it ran (so it goes round once more instead of leaving it).
+_DELIVERING: dict[uuid.UUID, asyncio.Task] = {}
+_AGAIN: set[uuid.UUID] = set()
+
+
+def _send_now_by_default() -> bool:
+    """Whether a `notify` that does not say sends where it is raised.
+
+    Never in the running app. Inside the test suite it does, so a test sees a
+    message the moment it raises it; the background path has its own tests,
+    which switch this off.
+    """
+    return _under_test_suite()
+
+
+def _session_factory():
+    """Sessions for background delivery. A function, so tests can hand in their own."""
+    from app.db.session import get_session_factory
+
+    return get_session_factory()
+
+
+def deliver_after_commit(session: AsyncSession, tenant_id: uuid.UUID) -> None:
+    """Start sending this tenant's queued messages once `session` commits.
+
+    Tied to the commit, not called now: the rows are not visible to another
+    session before it, and a transaction that rolls back must not have told
+    anyone anything.
+    """
+    pending = session.sync_session.info.setdefault(_AFTER_COMMIT_KEY, set())
+    pending.add(tenant_id)
+
+
+@event.listens_for(Session, "after_commit")
+def _start_delivery_after_commit(sync_session: Session) -> None:
+    for tenant_id in sync_session.info.pop(_AFTER_COMMIT_KEY, None) or ():
+        deliver_soon(tenant_id)
+
+
+@event.listens_for(Session, "after_rollback")
+def _forget_delivery_after_rollback(sync_session: Session) -> None:
+    sync_session.info.pop(_AFTER_COMMIT_KEY, None)
+
+
+def deliver_soon(tenant_id: uuid.UUID) -> None:
+    """Send a tenant's due messages in the background of this process.
+
+    Without a running event loop (a one-off script) it does nothing: the
+    scheduler's `notifications.process_due` job sends them within a minute.
+    """
+    if _send_now_by_default():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    running = _DELIVERING.get(tenant_id)
+    if running is not None and not running.done() and running.get_loop() is loop:
+        _AGAIN.add(tenant_id)
+        return
+    task = loop.create_task(_deliver_in_background(tenant_id), name=f"notify-{tenant_id}")
+    _DELIVERING[tenant_id] = task
+    task.add_done_callback(lambda done, key=tenant_id: _forget_task(key, done))
+
+
+def _forget_task(tenant_id: uuid.UUID, task: asyncio.Task) -> None:
+    if _DELIVERING.get(tenant_id) is task:
+        del _DELIVERING[tenant_id]
+
+
+async def _deliver_in_background(tenant_id: uuid.UUID) -> None:
+    while True:
+        _AGAIN.discard(tenant_id)
+        try:
+            async with _session_factory()() as session:
+                await process_due_notifications(session, tenant_id)
+        except Exception:
+            # The rows stay due; the scheduler's job picks them up.
+            logger.exception("Background delivery for tenant %s stopped", tenant_id)
+            return
+        if tenant_id not in _AGAIN:
+            return
+
+
+async def wait_for_background_delivery() -> None:
+    """Until every background delivery this process started has finished. For tests."""
+    loop = asyncio.get_running_loop()
+    while True:
+        running = [t for t in _DELIVERING.values() if t.get_loop() is loop and not t.done()]
+        if not running:
+            return
+        await asyncio.gather(*running, return_exceptions=True)
 
 
 async def _dispatch_one(
@@ -1146,23 +1276,39 @@ async def send_digests(session: AsyncSession, tenant_id: uuid.UUID) -> int:
 
 
 async def process_due_notifications(session: AsyncSession, tenant_id: uuid.UUID) -> int:
-    """Send whatever is due: retries and deferred messages.
+    """Send whatever is due: queued messages, retries and deferred ones.
 
-    The scheduled worker. Runs frequently and does nothing when nothing is due.
+    Run in the background after a commit that queued messages, and by the
+    scheduler every minute. Does nothing when nothing is due.
+
+    Two passes can run at once (two workers, or a background pass and the
+    scheduler), so the rows are claimed first: locked with SKIP LOCKED, given
+    a lease, committed. Each message is then committed as it goes, so a pass
+    cut off by a restart re-sends at most the one in flight.
     """
     now = datetime.now(UTC)
     policy = await _policy(session, tenant_id)
 
     due = (
         await session.scalars(
-            select(Notification).where(
+            select(Notification)
+            .where(
                 tenant_filter(Notification, tenant_id),
                 Notification.status.in_([NotificationStatus.QUEUED, NotificationStatus.DEFERRED]),
                 Notification.next_attempt_at.isnot(None),
                 Notification.next_attempt_at <= now,
             )
+            .order_by(Notification.next_attempt_at, Notification.created_at)
+            .limit(CLAIM_BATCH)
+            .with_for_update(skip_locked=True)
         )
     ).all()
+    if not due:
+        await session.commit()
+        return 0
+    for notification in due:
+        notification.next_attempt_at = now + CLAIM_LEASE
+    await session.commit()
 
     processed = 0
     for notification in due:
@@ -1170,6 +1316,8 @@ async def process_due_notifications(session: AsyncSession, tenant_id: uuid.UUID)
         if user is None:
             notification.status = NotificationStatus.FAILED
             notification.failure_reason = "The recipient no longer exists"
+            notification.next_attempt_at = None
+            await session.commit()
             continue
 
         meta_template = None
@@ -1182,8 +1330,13 @@ async def process_due_notifications(session: AsyncSession, tenant_id: uuid.UUID)
 
         if await _dispatch_one(session, notification, user, policy, meta_template):
             processed += 1
+        if notification.status not in (NotificationStatus.QUEUED, NotificationStatus.DEFERRED):
+            # Settled (sent, failed, dead-lettered): nothing left to attempt.
+            notification.next_attempt_at = None
+        await session.commit()
 
-    await session.commit()
+    if len(due) == CLAIM_BATCH:
+        deliver_soon(tenant_id)
     return processed
 
 
