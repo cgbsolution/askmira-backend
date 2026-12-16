@@ -307,8 +307,9 @@ async def run_reads(
                 employee_scope=[uuid.UUID(e) for e in (run.employee_scope or [])],
                 included_sources=run.included_sources,
                 reason=run.reason,
-                # Nobody approves an imported month: it was locked on import.
-                caller_may_approve=run.computed_by_user_id != user.id and not is_imported(run),
+                # Nobody approves an imported month: it was locked on import. Whoever
+                # computed a run may approve it themselves.
+                caller_may_approve=not is_imported(run),
                 unlocked_at=run.unlocked_at,
                 unlocked_by_name=names.get(run.unlocked_by_user_id),  # type: ignore[arg-type]
                 unlock_reason=run.unlock_reason,

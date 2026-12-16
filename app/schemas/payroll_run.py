@@ -210,7 +210,8 @@ class PayrollRunRead(BaseModel):
     included_sources: list[str] | None = None
     reason: str | None = None
 
-    # False when the caller computed this run: maker-checker.
+    # False only for an imported month, which was locked on import. Whoever
+    # computed a run may approve it.
     caller_may_approve: bool
 
     #: The last time an admin reopened this run after it was locked, and why.

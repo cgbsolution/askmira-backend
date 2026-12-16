@@ -340,7 +340,7 @@ async def acknowledge_variance(
 async def approve_run(
     run_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
 ) -> PayrollRunRead:
-    """Maker-checker sign-off, with fresh proof of identity. Marks every consumed input."""
+    """Sign-off, with fresh proof of identity. Marks every consumed input."""
     run = await run_service.approve_run(
         session,
         user,

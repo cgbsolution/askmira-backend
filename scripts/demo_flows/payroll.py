@@ -470,7 +470,7 @@ async def runs(demo: Demo) -> None:
                 f"/payroll/runs/{run['id']}/variances/{variance['employee_id']}/acknowledge",
                 {"note": variance_note(variance)},
             )
-        await priya.refused("POST", f"/payroll/runs/{run['id']}/approve", status=403)
+        # Priya computed it and may lock it too; here Karthik checks and locks it.
         await karthik.step_up("payroll.run_approve")
         await karthik.post(f"/payroll/runs/{run['id']}/approve")
         await priya.post(f"/payroll/runs/{run['id']}/publish")

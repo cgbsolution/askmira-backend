@@ -187,13 +187,10 @@ async def test_an_admin_unlocks_a_locked_run_fixes_it_and_locks_it_again(
         select(Payslip.id).where(Payslip.run_id == run_id, Payslip.employee_id == late_id)
     )
 
-    # Maker-checker still holds after the unlock: the maker recomputed it.
-    with pytest.raises(HTTPException) as exc:
-        await run_service.approve_run(session, org["maker"], run_id)
-    assert exc.value.status_code == 403
-    await _rolled_back(session, org)
-    relocked = await run_service.approve_run(session, org["checker"], run_id)
+    # The admin who unlocked and recomputed it locks it again themselves.
+    relocked = await run_service.approve_run(session, org["maker"], run_id)
     assert relocked.status is PayrollRunStatus.APPROVED
+    assert relocked.approved_by_user_id == org["maker"].id
     # The unlock stays on the run after it is locked again.
     assert relocked.unlock_count == 1 and relocked.unlock_reason is not None
 

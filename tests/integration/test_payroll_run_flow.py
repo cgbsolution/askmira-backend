@@ -388,14 +388,15 @@ async def test_a_run_end_to_end(session: AsyncSession, org, other_hr_user: User)
     assert meera_slip.tds_working["financial_year"] == "2026-27"
     assert Decimal(str(meera_slip.net_pay)) == Decimal("88200.00")
 
-    # Maker-checker.
-    with pytest.raises(HTTPException) as exc:
-        await run_service.approve_run(session, org["maker"], run.id)
-    assert exc.value.status_code == 403
+    # Whoever computed the run may approve and lock it too: a company with one
+    # payroll admin has nobody else to ask. The screen offers them the button.
+    read = await payslip_service.run_read(session, org["maker"], computed)
+    assert read.caller_may_approve is True
 
-    approved = await run_service.approve_run(session, org["checker"], run.id)
+    approved = await run_service.approve_run(session, org["maker"], run.id)
     assert approved.status is PayrollRunStatus.APPROVED
-    assert approved.approved_by_user_id == org["checker"].id
+    assert approved.approved_by_user_id == org["maker"].id
+    assert approved.computed_by_user_id == org["maker"].id
 
     # Immutable once approved.
     with pytest.raises(HTTPException) as exc:

@@ -1511,7 +1511,8 @@ async def approve_run(
     money moves. `acknowledge_variances` is kept for existing callers and does
     not approve past an unacknowledged flag.
 
-    The person who computed the run cannot approve it.
+    Whoever computed the run may approve it too: a company with one payroll
+    admin has nobody else to ask. Approval still asks for their password.
     """
     run = await get_run(session, user, run_id)
     refuse_if_imported(
@@ -1635,14 +1636,6 @@ async def approve_run(
                 f"{len(run.review_flags)} statutory question(s) on this run could not be "
                 f"determined by payroll. First: {run.review_flags[0]} "
                 "Resolve them and recompute — these cannot be acknowledged away."
-            ),
-        )
-    if run.computed_by_user_id is not None and run.computed_by_user_id == user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "You computed this run, so somebody else has to approve it. Payroll is "
-                "maker-checker: the person who prepares the numbers does not sign them off."
             ),
         )
     if confirm is not None:
