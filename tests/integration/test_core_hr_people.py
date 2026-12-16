@@ -148,6 +148,41 @@ async def test_hr_cannot_edit_or_deactivate_their_own_record(
     assert gone.status_code == 403
 
 
+async def test_hr_can_correct_an_employee_code(client, session, tenant, hr_user) -> None:
+    person = await _person(session, tenant, "OLD-001")
+    await _person(session, tenant, "TAKEN-7")
+    url = f"/api/v1/employees/{person.id}"
+
+    changed = await client.patch(url, headers=_auth(hr_user), json={"employee_code": " NEW-001 "})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["employee_code"] == "NEW-001"
+
+    # Unique in the workspace, case ignored; never blank or malformed.
+    clash = await client.patch(url, headers=_auth(hr_user), json={"employee_code": "taken-7"})
+    assert clash.status_code == 409
+    assert (
+        await client.patch(url, headers=_auth(hr_user), json={"employee_code": None})
+    ).status_code == 422
+    assert (
+        await client.patch(url, headers=_auth(hr_user), json={"employee_code": "bad code!"})
+    ).status_code == 422
+    # The same code again is no change, not a clash with itself.
+    same = await client.patch(url, headers=_auth(hr_user), json={"employee_code": "NEW-001"})
+    assert same.status_code == 200
+
+    await session.refresh(person)
+    assert person.employee_code == "NEW-001"
+    row = await session.scalar(
+        select(AuditLog).where(
+            AuditLog.entity_type == "employee",
+            AuditLog.entity_id == person.id,
+            AuditLog.summary.like("%code changed from OLD-001%"),
+        )
+    )
+    assert row is not None
+    assert row.changes["employee_code"] == {"from": "OLD-001", "to": "NEW-001"}
+
+
 async def test_references_from_another_tenant_are_refused(
     client, session, tenant, other_tenant, hr_user, employee
 ) -> None:
