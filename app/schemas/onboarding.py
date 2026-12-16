@@ -252,11 +252,17 @@ class TaskRead(BaseModel):
     note: str | None
     document_id: uuid.UUID | None
     document_title: str | None
+    #: HR's verdict on the uploaded file: not_required, pending, verified or rejected.
+    document_verification_status: str | None = None
+    #: Why HR rejected it (required on a rejection), or a note on a verification.
+    document_verification_note: str | None = None
     form_code: str | None = None
     #: The generated statutory form, once the joiner has generated it.
     form_letter_id: uuid.UUID | None = None
     #: Whether the caller may mark it done (or upload for it).
     can_complete: bool
+    #: Whether the caller may upload a replacement for a rejected document.
+    can_reupload: bool = False
     #: Whether the caller may skip, reassign or re-date it (HR).
     can_manage: bool
 

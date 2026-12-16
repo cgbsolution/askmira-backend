@@ -460,7 +460,10 @@ async def upload_document(
     request: Request,
     file: Annotated[UploadFile, File()],
 ) -> TaskRead:
-    """Upload a PDF, PNG or JPEG for a document task; it lands in the joiner's vault."""
+    """Upload a PDF, PNG or JPEG for a document task; it lands in the joiner's vault.
+
+    Also takes a replacement for a document HR rejected (`can_reupload`).
+    """
     # One byte past the limit is enough to know it is over the limit.
     data = await uploads.read_file(file, session, user.tenant_id)
     await onboarding.upload_for_task(session, user, task_id, data=data, request=request)

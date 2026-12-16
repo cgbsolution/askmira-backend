@@ -693,6 +693,11 @@ def can_complete(user: User, plan: OnboardingPlan, task: OnboardingTask) -> bool
         return False
     if task.status is not OnboardingTaskStatus.PENDING:
         return False
+    return _may_act_on(user, plan, task)
+
+
+def _may_act_on(user: User, plan: OnboardingPlan, task: OnboardingTask) -> bool:
+    """Whose task this is to do, whatever state it is in."""
     joiner = _is_joiner(user, plan)
     is_assignee = user.id is not None and task.assignee_user_id == user.id
     if task.owner_type is OnboardingOwnerType.NEW_JOINER:
@@ -708,6 +713,31 @@ def can_complete(user: User, plan: OnboardingPlan, task: OnboardingTask) -> bool
     if task.task_type is OnboardingTaskType.ACKNOWLEDGE_POLICY:
         return is_assignee
     return is_assignee or permissions.is_hr(user)
+
+
+def can_reupload(
+    user: User,
+    plan: OnboardingPlan,
+    task: OnboardingTask,
+    verification_status: str | None,
+) -> bool:
+    """Whether this caller may upload a replacement for a document HR rejected.
+
+    Only a rejection reopens the upload: a pending copy is still HR's to look
+    at, and a verified one is settled. A plan that completed is still open to
+    it, since the rejected file may have been the last task; a cancelled one is
+    not. The replacement removes the rejected file (see `upload_for_task`).
+    """
+    if plan.status is OnboardingPlanStatus.CANCELLED:
+        return False
+    if (
+        task.task_type is not OnboardingTaskType.DOCUMENT_UPLOAD
+        or task.status is not OnboardingTaskStatus.DONE
+        or task.document_id is None
+        or verification_status != DocumentVerification.REJECTED.value
+    ):
+        return False
+    return _may_act_on(user, plan, task)
 
 
 def can_manage(user: User, plan: OnboardingPlan) -> bool:
@@ -734,21 +764,30 @@ async def _task_reads(
         | {t.completed_by_user_id for t in tasks if t.completed_by_user_id},
     )
     document_ids = {t.document_id for t in tasks if t.document_id}
-    documents: dict[uuid.UUID, str] = {}
+    # Title, and HR's verdict on it: a rejection is the joiner's to fix.
+    documents: dict[uuid.UUID, tuple[str, str, str | None]] = {}
     if document_ids:
         rows = await session.execute(
             tenant_scoped(
-                select(EmployeeDocument.id, EmployeeDocument.title).where(
-                    EmployeeDocument.id.in_(document_ids)
-                ),
+                select(
+                    EmployeeDocument.id,
+                    EmployeeDocument.title,
+                    EmployeeDocument.verification_status,
+                    EmployeeDocument.verification_note,
+                ).where(EmployeeDocument.id.in_(document_ids)),
                 EmployeeDocument,
                 user,
             )
         )
-        documents = {doc_id: title for doc_id, title in rows.all()}
+        documents = {doc_id: (title, verdict, note) for doc_id, title, verdict, note in rows.all()}
     out = []
     for task in tasks:
         plan = plans[task.plan_id]
+        title, verdict, verdict_note = (
+            documents.get(task.document_id, (None, None, None))
+            if task.document_id
+            else (None, None, None)
+        )
         out.append(
             {
                 "id": task.id,
@@ -776,8 +815,11 @@ async def _task_reads(
                 "completed_at": task.completed_at,
                 "note": task.note,
                 "document_id": task.document_id,
-                "document_title": documents.get(task.document_id) if task.document_id else None,
+                "document_title": title,
+                "document_verification_status": verdict,
+                "document_verification_note": verdict_note,
                 "can_complete": can_complete(user, plan, task),
+                "can_reupload": can_reupload(user, plan, task, verdict),
                 "can_manage": can_manage(user, plan),
             }
         )
@@ -1528,6 +1570,12 @@ async def upload_for_task(
 ) -> OnboardingTask:
     """Complete a document task by uploading it into the joiner's vault.
 
+    Also the way back from a rejection: a task whose document HR rejected takes
+    a replacement, and only then. The new file becomes the task's document and
+    joins the verification queue again. The rejected file is removed from the
+    vault and from storage, as the vault's own delete does; the audit log keeps
+    what it was, why HR rejected it and who replaced it.
+
     The same checks as the vault: size and type read from the bytes, a
     generated storage key, the file written before the row and removed again if
     the row does not commit. Commits, because the file cleanup depends on it.
@@ -1535,7 +1583,32 @@ async def upload_for_task(
     task, plan = await _task_and_plan(session, user, task_id)
     if task.task_type is not OnboardingTaskType.DOCUMENT_UPLOAD:
         raise _conflict(f"'{task.title}' does not collect a document.")
-    _refuse_completion(user, plan, task)
+    previous: EmployeeDocument | None = None
+    if task.status is OnboardingTaskStatus.DONE and task.document_id is not None:
+        previous = await session.scalar(
+            tenant_scoped(
+                select(EmployeeDocument).where(EmployeeDocument.id == task.document_id),
+                EmployeeDocument,
+                user,
+            )
+        )
+    replacing = previous is not None
+    # Read now: the row is deleted in the transaction below.
+    previous_key = previous.file_url if previous is not None else None
+    if replacing:
+        if not can_reupload(user, plan, task, previous.verification_status):
+            if previous.verification_status != DocumentVerification.REJECTED.value:
+                raise _conflict(
+                    f"'{task.title}' can be uploaded again only after HR rejects the current "
+                    f"document; it is {previous.verification_status.replace('_', ' ')}."
+                )
+            if plan.status is OnboardingPlanStatus.CANCELLED:
+                raise _conflict("This onboarding plan is cancelled.")
+            raise permissions.forbidden(
+                f"'{task.title}' is uploaded again by the person it belongs to, or by HR."
+            )
+    else:
+        _refuse_completion(user, plan, task)
 
     accepted = await uploads.accept_for_tenant(session, user.tenant_id, data)
     kind, data = accepted.kind, accepted.data
@@ -1590,20 +1663,77 @@ async def upload_for_task(
                 **accepted.sizes,
                 "verification_status": verification.value,
                 "onboarding_task_id": str(task.id),
+                **({"replaces_document_id": str(previous.id)} if previous else {}),
             },
             summary=(
-                f"Uploaded '{document.title}' to {employee.employee_code}'s vault during onboarding"
+                f"Re-uploaded '{document.title}' to {employee.employee_code}'s vault after "
+                "it was rejected"
+                if previous
+                else f"Uploaded '{document.title}' to {employee.employee_code}'s vault "
+                "during onboarding"
             ),
             request=request,
         )
-        await _mark_done(
-            session, user, plan, task, note=None, document_id=document.id, request=request
-        )
+        if previous is not None:
+            # The task stays done; it now points at the new file.
+            task.document_id = document.id
+            task.completed_by_user_id = user.id
+            task.completed_at = datetime.now(UTC)
+            await session.flush()
+            await audit.record(
+                session,
+                tenant_id=user.tenant_id,
+                actor=user,
+                action=AuditAction.UPDATE,
+                entity_type="onboarding_task",
+                entity_id=task.id,
+                summary=f"Replaced the rejected document on onboarding task '{task.title}'",
+                changes={
+                    "document_id": {"from": str(previous.id), "to": str(document.id)},
+                },
+                request=request,
+            )
+            # The rejected file goes: one live copy per task, not a pile of
+            # wrong ones in the vault. The audit row is its record.
+            await audit.record(
+                session,
+                tenant_id=user.tenant_id,
+                action=AuditAction.DELETE,
+                entity_type="employee_document",
+                entity_id=previous.id,
+                actor=user,
+                changes={
+                    "employee_code": employee.employee_code,
+                    "category": previous.category,
+                    "title": previous.title,
+                    "verification_status": previous.verification_status,
+                    "rejection_note": previous.verification_note,
+                    "replaced_by_document_id": str(document.id),
+                    "onboarding_task_id": str(task.id),
+                },
+                summary=(
+                    f"Removed rejected '{previous.title}' from {employee.employee_code}'s "
+                    "vault: replaced by a new upload"
+                ),
+                request=request,
+            )
+            await session.delete(previous)
+            await session.flush()
+        else:
+            await _mark_done(
+                session, user, plan, task, note=None, document_id=document.id, request=request
+            )
         await session.commit()
     except BaseException:
         with contextlib.suppress(StorageError):
             await storage.delete(key)
         raise
+
+    # After the commit, as in the vault's delete: a failed commit must leave the
+    # old file for the row that still points at it.
+    if previous_key and previous_key != key:
+        with contextlib.suppress(StorageError):
+            await storage.delete(previous_key)
     return task
 
 
