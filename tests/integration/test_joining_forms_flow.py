@@ -324,6 +324,10 @@ async def test_a_form_goes_out_comes_back_and_fills_the_joiner(
 
     assert (await _submit(client, token, GOOD)).status_code == 409, "a form is sent back once"
     assert (await client.get(f"{PUBLIC}/{token}")).json()["state"] == "submitted"
+    # Add employees asks only for the forms sent back, and gets this one.
+    waiting = await client.get(f"{API}/joining-forms?state=submitted", headers=bearer(hr))
+    assert waiting.status_code == 200, waiting.text
+    assert [r["state"] for r in waiting.json()] == ["submitted"]
 
     # HR reads it (audited) and downloads a document.
     detail = await client.get(f"{API}/joining-forms/{row.id}", headers=bearer(hr))
@@ -435,6 +439,10 @@ async def test_a_form_goes_out_comes_back_and_fills_the_joiner(
     assert (row.status, row.employee_id, row.files) == ("added", employee.id, {})
     listed = (await client.get(f"{API}/joining-forms", headers=bearer(hr))).json()
     assert listed[0]["state"] == "added" and listed[0]["employee_code"] == "NJ900"
+    # Added: no longer offered on Add employees.
+    assert (
+        await client.get(f"{API}/joining-forms?state=submitted", headers=bearer(hr))
+    ).json() == []
 
     # The form cannot fill a second record; nothing of that attempt stays.
     twice = await client.post(
@@ -484,6 +492,12 @@ async def test_resend_expiry_withdrawal_and_delete(client, session, tenant, outb
     assert (await _submit(client, second_token, GOOD)).status_code == 410
     listed = (await client.get(f"{API}/joining-forms", headers=bearer(hr))).json()
     assert listed[0]["state"] == "expired"
+    assert (
+        await client.get(f"{API}/joining-forms?state=submitted", headers=bearer(hr))
+    ).json() == []
+    assert (
+        await client.get(f"{API}/joining-forms?state=bogus", headers=bearer(hr))
+    ).status_code == 422
 
     third = _token(
         (await client.post(f"{API}/joining-forms/{sent['id']}/resend", headers=bearer(hr))).json()[

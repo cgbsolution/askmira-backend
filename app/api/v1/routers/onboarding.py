@@ -11,7 +11,7 @@ particular task is decided per task in the service.
 from __future__ import annotations
 
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Path, Query, Request, Response, UploadFile, status
@@ -149,8 +149,14 @@ async def update_joining_template(
 
 
 @router.get("/joining-forms", response_model=list[JoiningRequestRead], dependencies=HR_ONLY)
-async def list_joining_forms(user: CurrentUser, session: DbSession) -> list[JoiningRequestRead]:
-    return [JoiningRequestRead(**row) for row in await joining_forms.list_requests(session, user)]
+async def list_joining_forms(
+    user: CurrentUser,
+    session: DbSession,
+    state: Literal["submitted"] | None = Query(default=None),
+) -> list[JoiningRequestRead]:
+    """Every joining form sent; `state=submitted` for only those sent back (Add employees)."""
+    rows = await joining_forms.list_requests(session, user, state=state)
+    return [JoiningRequestRead(**row) for row in rows]
 
 
 async def _sent(session, user, row, token: str) -> JoiningSent:

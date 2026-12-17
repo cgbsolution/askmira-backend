@@ -42,6 +42,7 @@ from fastapi import HTTPException, Request, UploadFile, status
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.core import permissions
 from app.core.deps import tenant_scoped
@@ -395,15 +396,22 @@ async def _reads(
     return out
 
 
-async def list_requests(session: AsyncSession, user: User) -> list[dict[str, Any]]:
+async def list_requests(
+    session: AsyncSession, user: User, *, state: str | None = None
+) -> list[dict[str, Any]]:
+    """Every form sent, newest first; with `state="submitted"`, only those sent back.
+
+    The answers are left unloaded: the list never shows them, and each one is
+    decrypted on load (bank, PAN and Aadhaar numbers), which is wasted work for
+    a list Add employees asks for every time it opens.
+    """
     permissions.require_hr(user, detail="Joining forms are HR's.")
-    rows = (
-        await session.scalars(
-            tenant_scoped(select(JoiningFormRequest), JoiningFormRequest, user).order_by(
-                JoiningFormRequest.last_sent_at.desc()
-            )
-        )
-    ).all()
+    stmt = tenant_scoped(select(JoiningFormRequest), JoiningFormRequest, user).options(
+        defer(JoiningFormRequest.answers)
+    )
+    if state == JoiningFormStatus.SUBMITTED.value:
+        stmt = stmt.where(JoiningFormRequest.status == JoiningFormStatus.SUBMITTED.value)
+    rows = (await session.scalars(stmt.order_by(JoiningFormRequest.last_sent_at.desc()))).all()
     return await _reads(session, user, list(rows))
 
 
