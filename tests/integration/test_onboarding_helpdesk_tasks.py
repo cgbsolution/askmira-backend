@@ -1,13 +1,14 @@
 """A joiner's IT tasks go to CGB Helpdesk when it is linked.
 
-* Starting onboarding raises one helpdesk ticket listing the IT tasks, as the
-  HR person who started it (signed use=act, create_ticket), in the category
-  that fits; each IT task carries the ticket's number.
+* Starting onboarding raises one helpdesk ticket per IT task (laptop, work
+  email), as the HR person who started it (signed use=act, create_ticket), each
+  in the category its title points to; each IT task carries its own ticket.
 * A helpdesk that refuses never stops onboarding: the plan starts, the IT tasks
-  say it was not sent, the audit log says why.
+  say it was not sent, the audit log says why. One refused task does not stop
+  the others.
 * Without the helpdesk linked, or with no IT tasks, nothing is sent.
-* It is raised only once the onboarding is saved: a save that rolls back
-  raises nothing, and a plan is sent once however often it is committed.
+* They are raised only once the onboarding is saved: a save that rolls back
+  raises nothing, and each task is sent once however often it is committed.
 """
 
 from __future__ import annotations
@@ -84,7 +85,7 @@ async def _start(session: AsyncSession, tenant: Tenant):
     return hr, employee, plan, it
 
 
-async def test_the_it_tasks_become_one_helpdesk_ticket(
+async def test_each_it_task_becomes_its_own_helpdesk_ticket(
     session: AsyncSession,
     tenant: Tenant,
     desk: FakeHelpdesk,  # noqa: F811
@@ -93,21 +94,55 @@ async def test_the_it_tasks_become_one_helpdesk_ticket(
     desk.answers[("query", "options")] = OPTIONS
     desk.answers[("act", "create_ticket")] = {"ticket": {"id": "t-1", "ref": "481"}}
     hr, employee, plan, it = await _start(session, tenant)
-    assert it, "the standard checklist has IT tasks"
+    assert sorted(t.title for t in it) == ["Create work email", "Provision laptop"]
 
-    [sent] = [c for c in desk.calls if c["body"]["kind"] == "create_ticket"]
-    assert sent["use"] == "act"
-    params = sent["body"]["params"]
-    assert sent["body"]["actor"]["email"] == hr.email
-    assert employee.employee_code in params["subject"] and "IT setup" in params["subject"]
-    assert params["category"] == "Hardware" and params["sub_category"] == "New Laptop"
+    sent = [c for c in desk.calls if c["body"]["kind"] == "create_ticket"]
+    assert len(sent) == 2, "one ticket per IT task"
+    by_task = {}
+    for call in sent:
+        assert call["use"] == "act"
+        assert call["body"]["actor"]["email"] == hr.email
+        params = call["body"]["params"]
+        assert employee.employee_code in params["subject"]
+        by_task[params["subject"].rsplit(": ", 1)[1]] = params
+
+    laptop, email = by_task["Provision laptop"], by_task["Create work email"]
+    assert (laptop["category"], laptop["sub_category"]) == ("Hardware", "New Laptop")
+    assert (email["category"], email["sub_category"]) == ("Software", "Email")
+    assert "Provision laptop" in laptop["description"]
+    assert "Create work email" not in laptop["description"], "a ticket is about its own task"
+    assert "One of 2 IT tasks" in laptop["description"]
     for task in it:
-        assert task.title in params["description"]
         assert "In CGB Helpdesk as ticket #481." in (task.description or "")
     summaries = (
         await session.scalars(select(AuditLog.summary).where(AuditLog.entity_id == plan.id))
     ).all()
-    assert any("sent to CGB Helpdesk as ticket #481" in s for s in summaries)
+    assert any("'Provision laptop'" in s and "as ticket #481" in s for s in summaries)
+    assert any("'Create work email'" in s and "as ticket #481" in s for s in summaries)
+
+
+async def test_one_refused_it_task_does_not_stop_the_other(
+    session: AsyncSession,
+    tenant: Tenant,
+    desk: FakeHelpdesk,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _link(session, tenant)
+    desk.answers[("query", "options")] = OPTIONS
+    handler = desk.handler
+
+    def laptop_refused(request: httpx.Request) -> httpx.Response:
+        if b"Provision laptop" in request.content:
+            return httpx.Response(422, json={"detail": "Hardware is closed for new tickets."})
+        return handler(request)
+
+    monkeypatch.setattr(desk, "handler", laptop_refused)
+    desk.answers[("act", "create_ticket")] = {"ticket": {"id": "t-2", "ref": "482"}}
+    _hr, _employee, plan, it = await _start(session, tenant)
+    by_title = {t.title: t.description or "" for t in it}
+    assert "Not sent to CGB Helpdesk" in by_title["Provision laptop"]
+    assert "In CGB Helpdesk as ticket #482." in by_title["Create work email"]
+    assert plan.status.value == "in_progress"
 
 
 async def test_a_refusing_helpdesk_never_stops_onboarding(

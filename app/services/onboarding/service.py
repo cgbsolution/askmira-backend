@@ -1112,8 +1112,8 @@ async def start_plan(
         },
         request=request,
     )
-    # With CGB Helpdesk linked, IT works the joiner's IT tasks there: one ticket,
-    # raised once this onboarding is saved (never for a save that fails).
+    # With CGB Helpdesk linked, IT works the joiner's IT tasks there: one ticket per
+    # IT task, raised once this onboarding is saved (never for a save that fails).
     from app.services.onboarding import helpdesk_tasks
 
     helpdesk_tasks.send_after_commit(session, user, plan, created)
