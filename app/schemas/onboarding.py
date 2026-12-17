@@ -143,6 +143,10 @@ class PlanCreate(BaseModel):
     buddy_employee_id: uuid.UUID | None = None
     #: Defaults to the employee's date of joining.
     joining_date: date | None = None
+    #: The checklist's tasks HR unticked for this joiner (template task ids): a
+    #: fresher's previous-employment documents, a laptop for someone who has one.
+    #: Left-out IT tasks raise no helpdesk ticket. At least one task must stay.
+    skip_task_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
 
 
 class JoinerCreate(BaseModel):
@@ -156,6 +160,8 @@ class JoinerCreate(BaseModel):
     #: Null adds the person without starting a checklist.
     template_id: uuid.UUID | None = None
     buddy_employee_id: uuid.UUID | None = None
+    #: The checklist's tasks unticked for this joiner (see PlanCreate).
+    skip_task_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
     #: Admins only: a login linked to the record, at the work email.
     create_login: bool = False
     send_welcome_email: bool = True
@@ -172,6 +178,8 @@ class JoinerCreate(BaseModel):
     def _buddy_needs_checklist(self) -> JoinerCreate:
         if self.buddy_employee_id is not None and self.template_id is None:
             raise ValueError("A buddy is named on a checklist. Choose a checklist too.")
+        if self.skip_task_ids and self.template_id is None:
+            raise ValueError("Tasks are left out of a checklist. Choose a checklist too.")
         return self
 
 

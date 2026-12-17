@@ -947,6 +947,33 @@ async def plan_detail(session: AsyncSession, user: User, plan_id: uuid.UUID) -> 
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _left_out(
+    template: OnboardingTemplate,
+    template_tasks: list[OnboardingTemplateTask],
+    skip_ids: list[uuid.UUID],
+) -> list[OnboardingTemplateTask]:
+    """The checklist's tasks HR unticked for this joiner (a laptop for a rehire who has
+    one, a fresher's previous-employment documents).
+
+    Any task may be left out, mandatory ones included: HR starts the plan and
+    knows the joiner, and the audit entry lists what was left out. Mandatory
+    still means what it always did for the tasks that are on the plan: they
+    must be done (or skipped with a reason) before it completes.
+    """
+    if not skip_ids:
+        return []
+    by_id = {t.id: t for t in template_tasks}
+    unknown = [s for s in skip_ids if s not in by_id]
+    if unknown:
+        raise _unprocessable(
+            f"A task left out is not on the checklist '{template.name}'. Reload and try again."
+        )
+    left_out = [by_id[s] for s in dict.fromkeys(skip_ids)]
+    if len(left_out) == len(template_tasks):
+        raise _unprocessable("Leave at least one task on the checklist.")
+    return left_out
+
+
 async def start_plan(
     session: AsyncSession,
     user: User,
@@ -979,6 +1006,8 @@ async def start_plan(
     template_tasks = (await _template_tasks(session, user, [template.id])).get(template.id, [])
     if not template_tasks:
         raise _conflict(f"The checklist '{template.name}' has no tasks yet. Add some first.")
+    left_out = _left_out(template, template_tasks, payload.skip_task_ids)
+    template_tasks = [t for t in template_tasks if t.id not in {s.id for s in left_out}]
 
     joining_date = payload.joining_date or employee.date_of_joining
     if joining_date is None:
@@ -1104,6 +1133,7 @@ async def start_plan(
             "joining_date": joining_date.isoformat(),
             "buddy_employee_id": str(buddy.id) if buddy else None,
             "tasks": len(created),
+            "left_out": [t.title for t in left_out] or None,
             "unassigned": sum(
                 1
                 for t in created
