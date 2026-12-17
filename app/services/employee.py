@@ -50,7 +50,7 @@ from app.services.payroll import grades
 #: A reporting chain longer than this is a loop or a data error.
 MAX_CHAIN = 25
 
-_NOT_NULL = ("first_name", "work_email", "employment_type", "status")
+_NOT_NULL = ("employee_code", "first_name", "work_email", "employment_type", "status")
 
 _EXIT_THROUGH_EXITS = (
     "An employee leaves through People > Exits, which runs clearance, the settlement and "
@@ -655,6 +655,30 @@ async def update_employee(
     for key in _NOT_NULL:
         if key in changes and changes[key] is None:
             raise _unprocessable(f"'{key}' cannot be cleared.")
+    old_code = employee.employee_code
+    if "employee_code" in changes:
+        new_code = changes["employee_code"].strip()
+        if new_code == old_code:
+            changes.pop("employee_code")
+        else:
+            # Case ignored: imports, payroll and the device sync match codes
+            # that way, so "emp-1" beside "EMP-1" would be two people as one.
+            taken = await session.scalar(
+                tenant_scoped(
+                    select(Employee.employee_code).where(
+                        func.upper(Employee.employee_code) == new_code.upper(),
+                        Employee.id != employee.id,
+                    ),
+                    Employee,
+                    user,
+                )
+            )
+            if taken is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Employee code {taken} is already in use by somebody else.",
+                )
+            changes["employee_code"] = new_code
     # Marking somebody Exited (or Abscond) here is HR recording that they have
     # gone, at once. Clearance and the settlement, where needed, stay under
     # People > Exits; the login goes now, as it does when an exit revokes access.
@@ -735,6 +759,8 @@ async def update_employee(
         setattr(employee, key, value)
 
     summary = f"Updated employee {employee.employee_code}"
+    if employee.employee_code != old_code:
+        summary = f"Updated employee {employee.employee_code} (code changed from {old_code})"
     if leaving:
         # Their login stops with them. Not every employee has one.
         accounts = (

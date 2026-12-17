@@ -11,7 +11,7 @@ particular task is decided per task in the service.
 from __future__ import annotations
 
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Path, Query, Request, Response, UploadFile, status
@@ -149,8 +149,14 @@ async def update_joining_template(
 
 
 @router.get("/joining-forms", response_model=list[JoiningRequestRead], dependencies=HR_ONLY)
-async def list_joining_forms(user: CurrentUser, session: DbSession) -> list[JoiningRequestRead]:
-    return [JoiningRequestRead(**row) for row in await joining_forms.list_requests(session, user)]
+async def list_joining_forms(
+    user: CurrentUser,
+    session: DbSession,
+    state: Literal["submitted"] | None = Query(default=None),
+) -> list[JoiningRequestRead]:
+    """Every joining form sent; `state=submitted` for only those sent back (Add employees)."""
+    rows = await joining_forms.list_requests(session, user, state=state)
+    return [JoiningRequestRead(**row) for row in rows]
 
 
 async def _sent(session, user, row, token: str) -> JoiningSent:
@@ -460,7 +466,10 @@ async def upload_document(
     request: Request,
     file: Annotated[UploadFile, File()],
 ) -> TaskRead:
-    """Upload a PDF, PNG or JPEG for a document task; it lands in the joiner's vault."""
+    """Upload a PDF, PNG or JPEG for a document task; it lands in the joiner's vault.
+
+    Also takes a replacement for a document HR rejected (`can_reupload`).
+    """
     # One byte past the limit is enough to know it is over the limit.
     data = await uploads.read_file(file, session, user.tenant_id)
     await onboarding.upload_for_task(session, user, task_id, data=data, request=request)
@@ -477,6 +486,18 @@ async def download_document(
         media_type=mime,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.post("/tasks/{task_id}/helpdesk", response_model=TaskRead, dependencies=HR_ONLY)
+async def send_task_to_helpdesk(
+    task_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
+) -> TaskRead:
+    """Send one IT task to CGB Helpdesk now (`can_send_to_helpdesk`): one that failed
+    when the plan started, or never went. The task's `helpdesk_state` says how it went.
+    """
+    await onboarding.send_task_to_helpdesk(session, user, task_id, request=request)
+    await session.commit()
+    return await _task_read(session, user, task_id)
 
 
 @router.post("/tasks/{task_id}/skip", response_model=TaskRead, dependencies=HR_ONLY)

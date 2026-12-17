@@ -68,6 +68,11 @@ class EmployeeUpdate(BaseModel):
     #: a future change is raised as a lifecycle event instead.
     changes_effective_from: date | None = None
 
+    #: A correction of the code. Unique in the workspace, case ignored. Devices,
+    #: imports and SSO that match people by code need the new one from then on.
+    employee_code: str | None = Field(
+        default=None, min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_\-/]+$"
+    )
     first_name: str | None = Field(default=None, min_length=1, max_length=128)
     last_name: str | None = Field(default=None, max_length=128)
     display_name: str | None = Field(default=None, max_length=255)

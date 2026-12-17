@@ -35,7 +35,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import permissions
-from app.core.deps import tenant_scoped
+from app.core.deps import has_direct_reports, tenant_scoped
 from app.models.audit import AuditAction
 from app.models.employee import (
     DocumentVerification,
@@ -693,6 +693,11 @@ def can_complete(user: User, plan: OnboardingPlan, task: OnboardingTask) -> bool
         return False
     if task.status is not OnboardingTaskStatus.PENDING:
         return False
+    return _may_act_on(user, plan, task)
+
+
+def _may_act_on(user: User, plan: OnboardingPlan, task: OnboardingTask) -> bool:
+    """Whose task this is to do, whatever state it is in."""
     joiner = _is_joiner(user, plan)
     is_assignee = user.id is not None and task.assignee_user_id == user.id
     if task.owner_type is OnboardingOwnerType.NEW_JOINER:
@@ -708,6 +713,31 @@ def can_complete(user: User, plan: OnboardingPlan, task: OnboardingTask) -> bool
     if task.task_type is OnboardingTaskType.ACKNOWLEDGE_POLICY:
         return is_assignee
     return is_assignee or permissions.is_hr(user)
+
+
+def can_reupload(
+    user: User,
+    plan: OnboardingPlan,
+    task: OnboardingTask,
+    verification_status: str | None,
+) -> bool:
+    """Whether this caller may upload a replacement for a document HR rejected.
+
+    Only a rejection reopens the upload: a pending copy is still HR's to look
+    at, and a verified one is settled. A plan that completed is still open to
+    it, since the rejected file may have been the last task; a cancelled one is
+    not. The replacement removes the rejected file (see `upload_for_task`).
+    """
+    if plan.status is OnboardingPlanStatus.CANCELLED:
+        return False
+    if (
+        task.task_type is not OnboardingTaskType.DOCUMENT_UPLOAD
+        or task.status is not OnboardingTaskStatus.DONE
+        or task.document_id is None
+        or verification_status != DocumentVerification.REJECTED.value
+    ):
+        return False
+    return _may_act_on(user, plan, task)
 
 
 def can_manage(user: User, plan: OnboardingPlan) -> bool:
@@ -734,21 +764,37 @@ async def _task_reads(
         | {t.completed_by_user_id for t in tasks if t.completed_by_user_id},
     )
     document_ids = {t.document_id for t in tasks if t.document_id}
-    documents: dict[uuid.UUID, str] = {}
+    # Title, and HR's verdict on it: a rejection is the joiner's to fix.
+    documents: dict[uuid.UUID, tuple[str, str, str | None]] = {}
     if document_ids:
         rows = await session.execute(
             tenant_scoped(
-                select(EmployeeDocument.id, EmployeeDocument.title).where(
-                    EmployeeDocument.id.in_(document_ids)
-                ),
+                select(
+                    EmployeeDocument.id,
+                    EmployeeDocument.title,
+                    EmployeeDocument.verification_status,
+                    EmployeeDocument.verification_note,
+                ).where(EmployeeDocument.id.in_(document_ids)),
                 EmployeeDocument,
                 user,
             )
         )
-        documents = {doc_id: title for doc_id, title in rows.all()}
+        documents = {doc_id: (title, verdict, note) for doc_id, title, verdict, note in rows.all()}
+    from app.services.onboarding import helpdesk_tasks
+
+    helpdesk_linked = False
+    if any(t.owner_type is OnboardingOwnerType.IT for t in tasks):
+        tenant = await session.get(Tenant, user.tenant_id)
+        helpdesk_linked = bool(tenant and (tenant.linked_products or {}).get("helpdesk"))
     out = []
     for task in tasks:
         plan = plans[task.plan_id]
+        ticket = helpdesk_tasks.ticket_state(task)
+        title, verdict, verdict_note = (
+            documents.get(task.document_id, (None, None, None))
+            if task.document_id
+            else (None, None, None)
+        )
         out.append(
             {
                 "id": task.id,
@@ -776,9 +822,22 @@ async def _task_reads(
                 "completed_at": task.completed_at,
                 "note": task.note,
                 "document_id": task.document_id,
-                "document_title": documents.get(task.document_id) if task.document_id else None,
+                "document_title": title,
+                "document_verification_status": verdict,
+                "document_verification_note": verdict_note,
                 "can_complete": can_complete(user, plan, task),
+                "can_reupload": can_reupload(user, plan, task, verdict),
                 "can_manage": can_manage(user, plan),
+                "helpdesk_state": ticket["state"],
+                "helpdesk_ticket": ticket["ref"],
+                "helpdesk_problem": ticket["reason"],
+                "can_send_to_helpdesk": (
+                    helpdesk_linked
+                    and task.owner_type is OnboardingOwnerType.IT
+                    and task.status is OnboardingTaskStatus.PENDING
+                    and ticket["state"] != "sent"
+                    and can_manage(user, plan)
+                ),
             }
         )
     return out
@@ -905,6 +964,33 @@ async def plan_detail(session: AsyncSession, user: User, plan_id: uuid.UUID) -> 
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _left_out(
+    template: OnboardingTemplate,
+    template_tasks: list[OnboardingTemplateTask],
+    skip_ids: list[uuid.UUID],
+) -> list[OnboardingTemplateTask]:
+    """The checklist's tasks HR unticked for this joiner (a laptop for a rehire who has
+    one, a fresher's previous-employment documents).
+
+    Any task may be left out, mandatory ones included: HR starts the plan and
+    knows the joiner, and the audit entry lists what was left out. Mandatory
+    still means what it always did for the tasks that are on the plan: they
+    must be done (or skipped with a reason) before it completes.
+    """
+    if not skip_ids:
+        return []
+    by_id = {t.id: t for t in template_tasks}
+    unknown = [s for s in skip_ids if s not in by_id]
+    if unknown:
+        raise _unprocessable(
+            f"A task left out is not on the checklist '{template.name}'. Reload and try again."
+        )
+    left_out = [by_id[s] for s in dict.fromkeys(skip_ids)]
+    if len(left_out) == len(template_tasks):
+        raise _unprocessable("Leave at least one task on the checklist.")
+    return left_out
+
+
 async def start_plan(
     session: AsyncSession,
     user: User,
@@ -937,6 +1023,8 @@ async def start_plan(
     template_tasks = (await _template_tasks(session, user, [template.id])).get(template.id, [])
     if not template_tasks:
         raise _conflict(f"The checklist '{template.name}' has no tasks yet. Add some first.")
+    left_out = _left_out(template, template_tasks, payload.skip_task_ids)
+    template_tasks = [t for t in template_tasks if t.id not in {s.id for s in left_out}]
 
     joining_date = payload.joining_date or employee.date_of_joining
     if joining_date is None:
@@ -1062,6 +1150,7 @@ async def start_plan(
             "joining_date": joining_date.isoformat(),
             "buddy_employee_id": str(buddy.id) if buddy else None,
             "tasks": len(created),
+            "left_out": [t.title for t in left_out] or None,
             "unassigned": sum(
                 1
                 for t in created
@@ -1070,8 +1159,8 @@ async def start_plan(
         },
         request=request,
     )
-    # With CGB Helpdesk linked, IT works the joiner's IT tasks there: one ticket,
-    # raised once this onboarding is saved (never for a save that fails).
+    # With CGB Helpdesk linked, IT works the joiner's IT tasks there: one ticket per
+    # IT task, raised once this onboarding is saved (never for a save that fails).
     from app.services.onboarding import helpdesk_tasks
 
     helpdesk_tasks.send_after_commit(session, user, plan, created)
@@ -1424,6 +1513,47 @@ async def form_acknowledged(session: AsyncSession, user: User, letter_id: uuid.U
     await _mark_done(session, user, plan, task, note="Signed by acknowledgement.", request=None)
 
 
+async def send_task_to_helpdesk(
+    session: AsyncSession,
+    user: User,
+    task_id: uuid.UUID,
+    *,
+    request: Request | None = None,
+) -> dict[str, Any]:
+    """HR sends one IT task to CGB Helpdesk now: one that failed when the plan
+    started (no helpdesk account then, the helpdesk down), or that never went.
+
+    The outcome is written on the task, as when the plan started; a refusal is
+    returned, not raised, so the task still carries why. The caller commits.
+    """
+    from app.services.onboarding import helpdesk_tasks
+    from app.services.products import data as products_data
+
+    task, plan = await _task_and_plan(session, user, task_id)
+    if not can_manage(user, plan):
+        raise permissions.forbidden(
+            "Only HR sends onboarding work to the helpdesk, and not on their own plan."
+        )
+    if task.owner_type is not OnboardingOwnerType.IT:
+        raise _conflict(f"'{task.title}' is not an IT task; only IT tasks go to the helpdesk.")
+    if task.status is not OnboardingTaskStatus.PENDING:
+        raise _conflict(f"'{task.title}' is already {task.status.value}.")
+    ticket = helpdesk_tasks.ticket_state(task)
+    if ticket["state"] == "sent":
+        raise _conflict(
+            f"'{task.title}' is already in CGB Helpdesk"
+            + (f" as ticket #{ticket['ref']}." if ticket["ref"] else ".")
+        )
+    employee = await session.get(Employee, plan.employee_id)
+    if employee is None:
+        raise _TASK_NOT_FOUND
+    user.has_reports = await has_direct_reports(session, user)
+    try:
+        return await helpdesk_tasks.send_again(session, user, plan, employee, task, request=request)
+    except products_data.ProductUnavailableError as exc:
+        raise _conflict(str(exc)) from exc
+
+
 async def skip_task(
     session: AsyncSession,
     user: User,
@@ -1528,6 +1658,12 @@ async def upload_for_task(
 ) -> OnboardingTask:
     """Complete a document task by uploading it into the joiner's vault.
 
+    Also the way back from a rejection: a task whose document HR rejected takes
+    a replacement, and only then. The new file becomes the task's document and
+    joins the verification queue again. The rejected file is removed from the
+    vault and from storage, as the vault's own delete does; the audit log keeps
+    what it was, why HR rejected it and who replaced it.
+
     The same checks as the vault: size and type read from the bytes, a
     generated storage key, the file written before the row and removed again if
     the row does not commit. Commits, because the file cleanup depends on it.
@@ -1535,7 +1671,32 @@ async def upload_for_task(
     task, plan = await _task_and_plan(session, user, task_id)
     if task.task_type is not OnboardingTaskType.DOCUMENT_UPLOAD:
         raise _conflict(f"'{task.title}' does not collect a document.")
-    _refuse_completion(user, plan, task)
+    previous: EmployeeDocument | None = None
+    if task.status is OnboardingTaskStatus.DONE and task.document_id is not None:
+        previous = await session.scalar(
+            tenant_scoped(
+                select(EmployeeDocument).where(EmployeeDocument.id == task.document_id),
+                EmployeeDocument,
+                user,
+            )
+        )
+    replacing = previous is not None
+    # Read now: the row is deleted in the transaction below.
+    previous_key = previous.file_url if previous is not None else None
+    if replacing:
+        if not can_reupload(user, plan, task, previous.verification_status):
+            if previous.verification_status != DocumentVerification.REJECTED.value:
+                raise _conflict(
+                    f"'{task.title}' can be uploaded again only after HR rejects the current "
+                    f"document; it is {previous.verification_status.replace('_', ' ')}."
+                )
+            if plan.status is OnboardingPlanStatus.CANCELLED:
+                raise _conflict("This onboarding plan is cancelled.")
+            raise permissions.forbidden(
+                f"'{task.title}' is uploaded again by the person it belongs to, or by HR."
+            )
+    else:
+        _refuse_completion(user, plan, task)
 
     accepted = await uploads.accept_for_tenant(session, user.tenant_id, data)
     kind, data = accepted.kind, accepted.data
@@ -1590,20 +1751,77 @@ async def upload_for_task(
                 **accepted.sizes,
                 "verification_status": verification.value,
                 "onboarding_task_id": str(task.id),
+                **({"replaces_document_id": str(previous.id)} if previous else {}),
             },
             summary=(
-                f"Uploaded '{document.title}' to {employee.employee_code}'s vault during onboarding"
+                f"Re-uploaded '{document.title}' to {employee.employee_code}'s vault after "
+                "it was rejected"
+                if previous
+                else f"Uploaded '{document.title}' to {employee.employee_code}'s vault "
+                "during onboarding"
             ),
             request=request,
         )
-        await _mark_done(
-            session, user, plan, task, note=None, document_id=document.id, request=request
-        )
+        if previous is not None:
+            # The task stays done; it now points at the new file.
+            task.document_id = document.id
+            task.completed_by_user_id = user.id
+            task.completed_at = datetime.now(UTC)
+            await session.flush()
+            await audit.record(
+                session,
+                tenant_id=user.tenant_id,
+                actor=user,
+                action=AuditAction.UPDATE,
+                entity_type="onboarding_task",
+                entity_id=task.id,
+                summary=f"Replaced the rejected document on onboarding task '{task.title}'",
+                changes={
+                    "document_id": {"from": str(previous.id), "to": str(document.id)},
+                },
+                request=request,
+            )
+            # The rejected file goes: one live copy per task, not a pile of
+            # wrong ones in the vault. The audit row is its record.
+            await audit.record(
+                session,
+                tenant_id=user.tenant_id,
+                action=AuditAction.DELETE,
+                entity_type="employee_document",
+                entity_id=previous.id,
+                actor=user,
+                changes={
+                    "employee_code": employee.employee_code,
+                    "category": previous.category,
+                    "title": previous.title,
+                    "verification_status": previous.verification_status,
+                    "rejection_note": previous.verification_note,
+                    "replaced_by_document_id": str(document.id),
+                    "onboarding_task_id": str(task.id),
+                },
+                summary=(
+                    f"Removed rejected '{previous.title}' from {employee.employee_code}'s "
+                    "vault: replaced by a new upload"
+                ),
+                request=request,
+            )
+            await session.delete(previous)
+            await session.flush()
+        else:
+            await _mark_done(
+                session, user, plan, task, note=None, document_id=document.id, request=request
+            )
         await session.commit()
     except BaseException:
         with contextlib.suppress(StorageError):
             await storage.delete(key)
         raise
+
+    # After the commit, as in the vault's delete: a failed commit must leave the
+    # old file for the row that still points at it.
+    if previous_key and previous_key != key:
+        with contextlib.suppress(StorageError):
+            await storage.delete(previous_key)
     return task
 
 

@@ -328,9 +328,17 @@ STANDARD_TASKS: tuple[StandardTask, ...] = (
         is_mandatory=False,
         form_code="ESI_DECL_STD",
     ),
+    # Two IT tasks, not one: with CGB Helpdesk linked each becomes its own ticket,
+    # so the laptop and the accounts can be picked up and closed separately.
     StandardTask(
-        "Provision laptop and work email",
-        "Laptop imaged and ready, email and core tool accounts created before day one.",
+        "Provision laptop",
+        "Laptop imaged, set up and ready to hand over on day one.",
+        OnboardingOwnerType.IT,
+        -2,
+    ),
+    StandardTask(
+        "Create work email",
+        "Work email and core tool accounts created, sign-in details ready before day one.",
         OnboardingOwnerType.IT,
         -2,
     ),

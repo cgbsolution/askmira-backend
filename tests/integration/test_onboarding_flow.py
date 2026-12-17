@@ -12,6 +12,7 @@ Three flows, each on a freshly built schema:
 
 from __future__ import annotations
 
+import uuid
 from datetime import timedelta
 
 import pytest
@@ -35,6 +36,7 @@ from app.models import (
 from app.services.onboarding import rules
 from app.services.onboarding import service as onboarding
 from app.services.scheduler.jobs import system_actor
+from app.services.storage import get_storage
 from tests.integration import platform_support
 from tests.integration.conftest import requires_db
 from tests.integration.platform_support import bearer, make_person
@@ -265,6 +267,141 @@ async def test_a_checklist_becomes_a_plan_that_the_people_on_it_complete(client,
     # Employees reach nothing HR-only.
     assert (await client.get(f"{API}/plans", headers=bearer(joiner))).status_code == 403
     assert (await client.get(f"{API}/templates", headers=bearer(manager))).status_code == 403
+
+
+async def test_a_rejected_onboarding_document_can_be_uploaded_again(client, session, tenant):
+    hr = await make_person(session, tenant, role=UserRole.ADMIN, name="Priya Hr")
+    it_user = await make_person(session, tenant, role=UserRole.EMPLOYEE, name="Ishan It")
+    joiner = await make_person(session, tenant, role=UserRole.EMPLOYEE, name="Neha Joiner")
+    joiner_emp = await _employee(session, joiner)
+    joiner_emp.status = EmploymentStatus.PRE_JOINING
+    joiner_emp.date_of_joining = rules.india_today() + timedelta(days=10)
+    await session.commit()
+
+    template = (
+        await client.post(f"{API}/templates", json=_checklist(it_user), headers=bearer(hr))
+    ).json()
+    plan = (
+        await client.post(
+            f"{API}/plans",
+            json={"employee_id": str(joiner.employee_id), "template_id": template["id"]},
+            headers=bearer(hr),
+        )
+    ).json()
+    task_id = next(t["id"] for t in plan["tasks"] if t["title"] == "Upload your PAN card")
+
+    def my_task(payload: dict) -> dict:
+        return next(t for t in payload["plan"]["tasks"] if t["id"] == task_id)
+
+    first = await client.post(
+        f"{API}/tasks/{task_id}/document",
+        files={"file": ("pan.png", PNG, "image/png")},
+        headers=bearer(joiner),
+    )
+    assert first.status_code == 200, first.text
+    first_doc = first.json()["document_id"]
+    old_key = (await session.get(EmployeeDocument, uuid.UUID(first_doc))).file_url
+    assert await get_storage().exists(old_key) is True
+
+    # Waiting on HR: shown as pending, and not yet open to a second upload.
+    seen = my_task((await client.get(f"{API}/me", headers=bearer(joiner))).json())
+    assert seen["document_verification_status"] == "pending"
+    assert seen["can_reupload"] is False
+    early = await client.post(
+        f"{API}/tasks/{task_id}/document",
+        files={"file": ("pan.png", PNG, "image/png")},
+        headers=bearer(joiner),
+    )
+    assert early.status_code == 409
+
+    rejected = await client.post(
+        f"/api/v1/documents/{first_doc}/verify",
+        json={"decision": "rejected", "note": "The photo is blurred; scan it again."},
+        headers=bearer(hr),
+    )
+    assert rejected.status_code == 200, rejected.text
+
+    # The joiner sees why, and may upload again.
+    seen = my_task((await client.get(f"{API}/me", headers=bearer(joiner))).json())
+    assert seen["status"] == "done"
+    assert seen["document_verification_status"] == "rejected"
+    assert seen["document_verification_note"] == "The photo is blurred; scan it again."
+    assert seen["can_reupload"] is True
+    assert seen["can_complete"] is False
+    # Not somebody else's to replace.
+    assert (
+        await client.post(
+            f"{API}/tasks/{task_id}/document",
+            files={"file": ("pan.png", PNG, "image/png")},
+            headers=bearer(it_user),
+        )
+    ).status_code in (403, 404)
+
+    again = await client.post(
+        f"{API}/tasks/{task_id}/document",
+        files={"file": ("pan-rescanned.png", PNG, "image/png")},
+        headers=bearer(joiner),
+    )
+    assert again.status_code == 200, again.text
+    body = again.json()
+    assert body["status"] == "done"
+    assert body["document_id"] != first_doc
+    assert body["document_verification_status"] == "pending"
+    assert body["can_reupload"] is False
+
+    # The rejected file is gone, row and bytes; the new one waits for HR.
+    session.expire_all()
+    assert await session.get(EmployeeDocument, uuid.UUID(first_doc)) is None
+    assert await get_storage().exists(old_key) is False
+    new = await session.get(EmployeeDocument, uuid.UUID(body["document_id"]))
+    assert new.verification_status == "pending"
+    assert await get_storage().exists(new.file_url) is True
+    removed = await session.scalar(
+        select(AuditLog).where(
+            AuditLog.entity_type == "employee_document",
+            AuditLog.entity_id == uuid.UUID(first_doc),
+            AuditLog.summary.like("Removed rejected%"),
+        )
+    )
+    assert removed is not None
+    assert removed.changes["rejection_note"] == "The photo is blurred; scan it again."
+    # Only one document for the task is left in the joiner's vault.
+    assert (
+        await session.scalar(
+            select(func.count(EmployeeDocument.id)).where(
+                EmployeeDocument.employee_id == joiner.employee_id,
+                EmployeeDocument.category == "id_proof",
+            )
+        )
+        == 1
+    )
+
+    # Once HR accepts the new file, the upload closes for good.
+    verified = await client.post(
+        f"/api/v1/documents/{body['document_id']}/verify",
+        json={"decision": "verified"},
+        headers=bearer(hr),
+    )
+    assert verified.status_code == 200, verified.text
+    seen = my_task((await client.get(f"{API}/me", headers=bearer(joiner))).json())
+    assert seen["document_verification_status"] == "verified"
+    assert seen["can_reupload"] is False
+    late = await client.post(
+        f"{API}/tasks/{task_id}/document",
+        files={"file": ("pan.png", PNG, "image/png")},
+        headers=bearer(joiner),
+    )
+    assert late.status_code == 409
+    assert (
+        await session.scalar(
+            select(func.count(AuditLog.id)).where(
+                AuditLog.entity_type == "onboarding_task",
+                AuditLog.entity_id == uuid.UUID(task_id),
+                AuditLog.summary.like("Replaced the rejected document%"),
+            )
+        )
+        == 1
+    )
 
 
 async def test_joining_day_activates_pre_joiners_and_a_hire_starts_on_the_default(session, tenant):

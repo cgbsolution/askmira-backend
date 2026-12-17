@@ -1,16 +1,20 @@
 """A joiner's IT tasks, sent to CGB Helpdesk when it is linked.
 
-Onboarding gives IT its own tasks (a laptop from the register, accounts,
-equipment assigned). With the helpdesk linked, that is where the IT team works,
-so starting a joiner's onboarding raises one helpdesk ticket listing them, as
-the HR person who started it, through the helpdesk's own rules (products.act,
-use=act, kind ``create_ticket``). The ticket's number is written on each IT task
-so HR and IT see the same thing.
+Onboarding gives IT its own tasks (a laptop, a work email, VPN access). With the
+helpdesk linked, that is where the IT team works, so starting a joiner's
+onboarding raises **one helpdesk ticket per IT task**, as the HR person who
+started it, through the helpdesk's own rules (products.act, use=act, kind
+``create_ticket``). Separate tickets let different people in IT pick up the
+laptop and the email, and close each when it is done. Each ticket goes in the
+category its task's title points to (a laptop under hardware, an email under
+access or email), and its number is written on its own task so HR and IT see
+the same thing.
 
-The ticket is raised only once the onboarding is saved (after the commit, in a
+The tickets are raised only once the onboarding is saved (after the commit, in a
 session of its own): a joiner whose save fails — an email that already signs
-in, a double click — leaves no ticket behind, and saving again raises one, not
-two. A plan whose IT tasks already carry the ticket is never sent again.
+in, a double click — leaves no ticket behind, and saving again raises each
+ticket once, not twice. An IT task that already carries its ticket (or the note
+that it could not be sent) is never sent again.
 
 Onboarding never waits on the helpdesk: if it cannot be reached or refuses, the
 plan still starts, each IT task says so, and the audit log records why.
@@ -20,8 +24,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
@@ -44,49 +50,212 @@ from app.services import audit
 from app.services.products import data as products
 from app.services.products.catalogue import PRODUCTS
 
-__all__ = ["drain", "send_after_commit", "send_it_tasks"]
+__all__ = ["drain", "send_after_commit", "send_again", "send_it_tasks", "ticket_state"]
 
 logger = logging.getLogger("askmira.onboarding.helpdesk")
 
 PRODUCT = "helpdesk"
 BRAND = PRODUCTS[PRODUCT].brand
-#: The helpdesk categories an onboarding ticket fits, best first.
-_CATEGORY_WORDS = ("onboard", "joiner", "access", "hardware", "laptop", "equipment", "asset")
 
 
-#: Sub categories that mean setting someone up, best first.
-_SUB_WORDS = ("onboard", "joiner", "new", "setup", "set up", "provision", "laptop")
+@dataclass(frozen=True, slots=True)
+class _Topic:
+    """What an IT task is about, told by words in its title, and where it is filed."""
+
+    #: Words in the task's title (or instructions) that mean this topic.
+    task_words: tuple[str, ...]
+    #: Words in a helpdesk category, or one of its sub categories, best first.
+    category_words: tuple[str, ...]
+    #: Sub categories that mean setting this up for someone new, best first.
+    sub_words: tuple[str, ...]
 
 
-def _pick_category(categories: dict[str, list[str]]) -> tuple[str, str] | None:
-    """The category (and sub category) that fits a new joiner's IT setup best."""
-    for word in _CATEGORY_WORDS:
+#: Checked in order: a task that names both a laptop and an email files as hardware.
+_TOPICS: tuple[_Topic, ...] = (
+    _Topic(
+        task_words=(
+            "laptop",
+            "desktop",
+            "computer",
+            "hardware",
+            "device",
+            "monitor",
+            "phone",
+            "equipment",
+            "asset",
+        ),
+        category_words=("laptop", "hardware", "equipment", "asset", "device"),
+        sub_words=("new", "provision", "setup", "set up", "onboard", "laptop"),
+    ),
+    _Topic(
+        task_words=(
+            "email",
+            "e-mail",
+            "mail",
+            "account",
+            "login",
+            "access",
+            "vpn",
+            "software",
+            "licen",
+            "tool",
+        ),
+        category_words=("email", "mail", "account", "access", "software"),
+        sub_words=("email", "mail", "account", "new", "create", "setup", "access"),
+    ),
+)
+
+#: For an IT task that names neither: whatever fits setting up a new joiner.
+_ONBOARDING = _Topic(
+    task_words=(),
+    category_words=("onboard", "joiner", "access", "hardware", "laptop", "equipment", "asset"),
+    sub_words=("onboard", "joiner", "new", "setup", "set up", "provision", "laptop"),
+)
+
+
+#: Words in a sub category that mean setting something up, not fixing it.
+_SETUP_WORDS = ("new", "create", "setup", "set up", "provision", "onboard", "joiner")
+#: Words in a sub category that mean fixing something: never a new joiner's setup.
+_FAULT_WORDS = ("issue", "repair", "reset", "problem", "broken", "fault", "error")
+
+
+def _sub(subs: list[str], own: tuple[str, ...], topic: _Topic, named: str) -> str:
+    """The sub category for setting this up: what the task names, for someone new."""
+    usable = [s for s in subs if not any(w in s.lower() for w in _FAULT_WORDS)]
+    for wanted in (
+        # "New Laptop" for a laptop task, over "Laptop Issue".
+        lambda s: any(w in s for w in own) and any(w in s for w in _SETUP_WORDS),
+        # "VPN" for a VPN task, over "Email".
+        lambda s: any(w in s for w in own),
+    ):
+        found = next((s for s in usable if wanted(s.lower())), None)
+        if found:
+            return found
+    return next((s for w in topic.sub_words for s in usable if w in s.lower()), named)
+
+
+def _match(
+    categories: dict[str, list[str]], topic: _Topic, own: tuple[str, ...] = ()
+) -> tuple[str, str] | None:
+    """The first category (or sub category) to carry one of the task's own words, then
+    one of the topic's."""
+    for word in (*own, *topic.category_words):
         for name, subs in categories.items():
             named = next((s for s in subs if word in s.lower()), "")
             if word in name.lower() or named:
-                setup = next((s for w in _SUB_WORDS for s in subs if w in s.lower()), named)
-                return name, setup
-    return next(((name, "") for name in categories), None)
+                return name, _sub(subs, own, topic, named)
+    return None
 
 
-def _description(employee: Employee, joining: date, tasks: list[OnboardingTask]) -> str:
+def _pick_category(
+    categories: dict[str, list[str]], task: OnboardingTask | None = None
+) -> tuple[str, str] | None:
+    """The category (and sub category) that fits this IT task best.
+
+    By its title first (then its instructions): a laptop under hardware, an
+    email under email or access. Failing that, whatever fits setting up a new
+    joiner; failing that, the helpdesk's first category.
+    """
+    if task is not None:
+        for text in (task.title, task.description or ""):
+            said = text.lower()
+            for topic in _TOPICS:
+                own = tuple(word for word in topic.task_words if word in said)
+                if own:
+                    found = _match(categories, topic, own)
+                    if found:
+                        return found
+    return _match(categories, _ONBOARDING) or next(((name, "") for name in categories), None)
+
+
+def _subject(employee: Employee, joining: date, task: OnboardingTask) -> str:
+    return (
+        f"New joiner {employee.full_name} ({employee.employee_code}), {joining:%d %b}: {task.title}"
+    )[:200]
+
+
+def _description(employee: Employee, joining: date, task: OnboardingTask, of: int) -> str:
     lines = [
         f"{employee.full_name} ({employee.employee_code}) joins on {joining:%d %b %Y}"
         + (f" as {employee.designation}" if employee.designation else "")
         + ".",
         "",
-        "IT tasks from their onboarding checklist in AskMiraa:",
+        f"IT task from their onboarding checklist in AskMiraa: {task.title} "
+        f"(due {task.due_date:%d %b %Y}).",
     ]
-    for task in tasks:
-        lines.append(f"- {task.title} (due {task.due_date:%d %b %Y})")
-        if task.description:
-            lines.append(f"  {task.description.strip()[:300]}")
+    if task.description:
+        lines.append(task.description.strip()[:1000])
+    if of > 1:
+        lines += ["", f"One of {of} IT tasks for this joiner; each has its own ticket."]
     lines += ["", "Raised by AskMiraa when HR started the onboarding."]
     return "\n".join(lines)[:5000]
 
 
 def _note(task: OnboardingTask, line: str) -> None:
     task.description = f"{task.description.rstrip()}\n\n{line}" if task.description else line
+
+
+def _already_tried(task: OnboardingTask) -> bool:
+    """The task carries its ticket, or the note that it could not be sent."""
+    return BRAND in (task.description or "")
+
+
+_SENT = re.compile(
+    rf"In {re.escape(BRAND)} as ticket #(?P<ref>[^\s.]+)\.|Sent to {re.escape(BRAND)}\."
+)
+_FAILED = re.compile(
+    rf"Not sent to {re.escape(BRAND)} \((?P<reason>.*)\)\. Raise it there by hand\."
+)
+
+
+def ticket_state(task: OnboardingTask) -> dict[str, str | None]:
+    """Where an IT task stands with the helpdesk, from the note sending left on it.
+
+    ``state`` is "sent" (with the ticket's number when the helpdesk gave one),
+    "failed" (with the helpdesk's reason), or None: not an IT task, the helpdesk
+    not linked when the plan started, or not tried yet. The last note wins, so a
+    task sent again after a failure reads as sent.
+    """
+    none: dict[str, str | None] = {"state": None, "ref": None, "reason": None}
+    if task.owner_type is not OnboardingOwnerType.IT or not task.description:
+        return none
+    last: dict[str, str | None] = none
+    for line in task.description.splitlines():
+        if sent := _SENT.search(line):
+            last = {"state": "sent", "ref": sent.group("ref"), "reason": None}
+        elif failed := _FAILED.search(line):
+            last = {"state": "failed", "ref": None, "reason": failed.group("reason")}
+    return last
+
+
+def _drop_failures(task: OnboardingTask) -> None:
+    """Take the "not sent" notes off a task about to be sent again."""
+    kept = [line for line in (task.description or "").split("\n\n") if not _FAILED.search(line)]
+    task.description = "\n\n".join(kept).strip() or None
+
+
+async def send_again(
+    session: AsyncSession,
+    user: User,
+    plan: OnboardingPlan,
+    employee: Employee,
+    task: OnboardingTask,
+    *,
+    request: Request | None = None,
+) -> dict[str, Any]:
+    """Send one IT task to the helpdesk now: one that failed, or that never went.
+
+    Its old "not sent" note is replaced by the outcome. The caller commits.
+    """
+    before = task.description
+    _drop_failures(task)
+    result = await send_it_tasks(session, user, plan, employee, [task], request=request)
+    if result is None:
+        task.description = before
+        raise products.ProductUnavailableError(
+            f"{BRAND} is not linked to your workspace, or you have no access to it."
+        )
+    return result["tickets"][0]
 
 
 async def send_it_tasks(
@@ -98,8 +267,12 @@ async def send_it_tasks(
     *,
     request: Request | None = None,
 ) -> dict[str, Any] | None:
-    """Raise the joiner's IT tasks as one helpdesk ticket. None when there is nothing to send."""
-    it = [t for t in tasks if t.owner_type is OnboardingOwnerType.IT]
+    """Raise one helpdesk ticket per IT task not sent yet. None when there is nothing to send.
+
+    Each task stands alone: one the helpdesk refuses is noted as not sent, and
+    the others still go.
+    """
+    it = [t for t in tasks if t.owner_type is OnboardingOwnerType.IT and not _already_tried(t)]
     if not it:
         return None
     tenant = await session.get(Tenant, user.tenant_id)
@@ -108,33 +281,8 @@ async def send_it_tasks(
     if await products.role_in(session, user, PRODUCT) is None:
         return None
 
-    try:
-        options = await products.ask(session, user, PRODUCT, "options", {})
-        categories = {
-            str(c.get("name")): [str(s) for s in c.get("sub_categories") or []]
-            for c in options.get("categories") or []
-            if isinstance(c, dict) and c.get("name")
-        }
-        chosen = _pick_category(categories)
-        if chosen is None:
-            raise products.ProductUnavailableError(f"{BRAND} has no ticket categories set up.")
-        category, sub = chosen
-        params: dict[str, Any] = {
-            "subject": (
-                f"New joiner {employee.full_name} ({employee.employee_code}), "
-                f"{plan.joining_date:%d %b}: IT setup"
-            )[:200],
-            "description": _description(employee, plan.joining_date, it),
-            "category": category,
-            "priority": "medium",
-        }
-        if sub:
-            params["sub_category"] = sub
-        answer = await products.act(session, user, PRODUCT, "create_ticket", params)
-    except products.ProductUnavailableError as exc:
-        reason = str(exc)
-        for task in it:
-            _note(task, f"Not sent to {BRAND} ({reason}). Raise it there by hand.")
+    async def refused(task: OnboardingTask, reason: str) -> dict[str, Any]:
+        _note(task, f"Not sent to {BRAND} ({reason}). Raise it there by hand.")
         await audit.record(
             session,
             tenant_id=user.tenant_id,
@@ -142,30 +290,71 @@ async def send_it_tasks(
             action=AuditAction.UPDATE,
             entity_type="onboarding_plan",
             entity_id=plan.id,
-            summary=f"IT tasks for {employee.employee_code} could not be sent to {BRAND}: {reason}",
+            summary=(
+                f"IT task '{task.title}' for {employee.employee_code} could not be sent "
+                f"to {BRAND}: {reason}"
+            )[:500],
+            changes={"task_id": str(task.id), "task": task.title, "reason": reason},
             request=request,
         )
-        return {"sent": False, "reason": reason}
+        return {"task": task.title, "sent": False, "reason": reason}
 
-    ticket = answer.get("ticket") if isinstance(answer.get("ticket"), dict) else {}
-    ref = str(ticket.get("ref") or "")[:12]
+    try:
+        options = await products.ask(session, user, PRODUCT, "options", {})
+    except products.ProductUnavailableError as exc:
+        return {"tickets": [await refused(task, str(exc)) for task in it]}
+    categories = {
+        str(c.get("name")): [str(s) for s in c.get("sub_categories") or []]
+        for c in options.get("categories") or []
+        if isinstance(c, dict) and c.get("name")
+    }
+
+    results: list[dict[str, Any]] = []
     for task in it:
+        chosen = _pick_category(categories, task)
+        if chosen is None:
+            results.append(await refused(task, f"{BRAND} has no ticket categories set up."))
+            continue
+        category, sub = chosen
+        params: dict[str, Any] = {
+            "subject": _subject(employee, plan.joining_date, task),
+            "description": _description(employee, plan.joining_date, task, len(it)),
+            "category": category,
+            "priority": "medium",
+        }
+        if sub:
+            params["sub_category"] = sub
+        try:
+            answer = await products.act(session, user, PRODUCT, "create_ticket", params)
+        except products.ProductUnavailableError as exc:
+            results.append(await refused(task, str(exc)))
+            continue
+
+        ticket = answer.get("ticket") if isinstance(answer.get("ticket"), dict) else {}
+        ref = str(ticket.get("ref") or "")[:12]
         _note(task, f"In {BRAND} as ticket #{ref}." if ref else f"Sent to {BRAND}.")
-    await audit.record(
-        session,
-        tenant_id=user.tenant_id,
-        actor=user,
-        action=AuditAction.UPDATE,
-        entity_type="onboarding_plan",
-        entity_id=plan.id,
-        summary=(
-            f"{len(it)} IT task(s) for {employee.employee_code} sent to {BRAND}"
-            + (f" as ticket #{ref}" if ref else "")
-        ),
-        changes={"helpdesk_ticket": ref or None, "tasks": [t.title for t in it]},
-        request=request,
-    )
-    return {"sent": True, "ref": ref, "category": category}
+        await audit.record(
+            session,
+            tenant_id=user.tenant_id,
+            actor=user,
+            action=AuditAction.UPDATE,
+            entity_type="onboarding_plan",
+            entity_id=plan.id,
+            summary=(
+                f"IT task '{task.title}' for {employee.employee_code} sent to {BRAND}"
+                + (f" as ticket #{ref}" if ref else "")
+            )[:500],
+            changes={
+                "helpdesk_ticket": ref or None,
+                "task_id": str(task.id),
+                "task": task.title,
+                "category": category,
+                "sub_category": sub or None,
+            },
+            request=request,
+        )
+        results.append({"task": task.title, "sent": True, "ref": ref, "category": category})
+    return {"tickets": results}
 
 
 # ── Once the onboarding is saved ────────────────────────────────────────────
@@ -235,9 +424,11 @@ async def _send_later(tenant_id: uuid.UUID, user_id: uuid.UUID, plan_id: uuid.UU
                     )
                 ).all()
             )
-            it = [t for t in tasks if t.owner_type is OnboardingOwnerType.IT]
-            if employee is None or not it or any(BRAND in (t.description or "") for t in it):
-                return  # sent (or tried) already
+            it = [
+                t for t in tasks if t.owner_type is OnboardingOwnerType.IT and not _already_tried(t)
+            ]
+            if employee is None or not it:
+                return  # each IT task sent (or tried) already
             await send_it_tasks(session, user, plan, employee, it)
             await session.commit()
     except Exception:  # the onboarding is saved; a ticket that failed is logged, not raised
