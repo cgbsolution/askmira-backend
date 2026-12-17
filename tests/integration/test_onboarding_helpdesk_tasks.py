@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -164,6 +165,32 @@ async def test_a_refusing_helpdesk_never_stops_onboarding(
         await session.scalars(select(AuditLog.summary).where(AuditLog.entity_id == plan.id))
     ).all()
     assert any("could not be sent to CGB Helpdesk" in s for s in summaries)
+
+
+async def test_hr_sends_a_failed_it_task_again(
+    session: AsyncSession,
+    tenant: Tenant,
+    desk: FakeHelpdesk,  # noqa: F811
+) -> None:
+    await _link(session, tenant)
+    desk.answers[("query", "options")] = OPTIONS
+    desk.answers[("act", "create_ticket")] = httpx.Response(
+        422, json={"detail": "You don't have a CGB Helpdesk account yet."}
+    )
+    hr, _employee, _plan, it = await _start(session, tenant)
+    laptop = next(t for t in it if t.title == "Provision laptop")
+    assert helpdesk_tasks.ticket_state(laptop)["state"] == "failed"
+
+    # The account is sorted out; HR sends it again and it goes, once.
+    desk.answers[("act", "create_ticket")] = {"ticket": {"id": "t-9", "ref": "499"}}
+    await onboarding.send_task_to_helpdesk(session, hr, laptop.id)
+    await session.commit()
+    await session.refresh(laptop)
+    assert helpdesk_tasks.ticket_state(laptop) == {"state": "sent", "ref": "499", "reason": None}
+    assert "Not sent" not in (laptop.description or "")
+    with pytest.raises(HTTPException) as again:
+        await onboarding.send_task_to_helpdesk(session, hr, laptop.id)
+    assert again.value.status_code == 409
 
 
 async def test_nothing_is_sent_without_the_helpdesk_linked(

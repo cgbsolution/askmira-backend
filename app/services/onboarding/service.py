@@ -35,7 +35,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import permissions
-from app.core.deps import tenant_scoped
+from app.core.deps import has_direct_reports, tenant_scoped
 from app.models.audit import AuditAction
 from app.models.employee import (
     DocumentVerification,
@@ -780,9 +780,16 @@ async def _task_reads(
             )
         )
         documents = {doc_id: (title, verdict, note) for doc_id, title, verdict, note in rows.all()}
+    from app.services.onboarding import helpdesk_tasks
+
+    helpdesk_linked = False
+    if any(t.owner_type is OnboardingOwnerType.IT for t in tasks):
+        tenant = await session.get(Tenant, user.tenant_id)
+        helpdesk_linked = bool(tenant and (tenant.linked_products or {}).get("helpdesk"))
     out = []
     for task in tasks:
         plan = plans[task.plan_id]
+        ticket = helpdesk_tasks.ticket_state(task)
         title, verdict, verdict_note = (
             documents.get(task.document_id, (None, None, None))
             if task.document_id
@@ -821,6 +828,16 @@ async def _task_reads(
                 "can_complete": can_complete(user, plan, task),
                 "can_reupload": can_reupload(user, plan, task, verdict),
                 "can_manage": can_manage(user, plan),
+                "helpdesk_state": ticket["state"],
+                "helpdesk_ticket": ticket["ref"],
+                "helpdesk_problem": ticket["reason"],
+                "can_send_to_helpdesk": (
+                    helpdesk_linked
+                    and task.owner_type is OnboardingOwnerType.IT
+                    and task.status is OnboardingTaskStatus.PENDING
+                    and ticket["state"] != "sent"
+                    and can_manage(user, plan)
+                ),
             }
         )
     return out
@@ -1494,6 +1511,47 @@ async def form_acknowledged(session: AsyncSession, user: User, letter_id: uuid.U
     if plan is None:
         return
     await _mark_done(session, user, plan, task, note="Signed by acknowledgement.", request=None)
+
+
+async def send_task_to_helpdesk(
+    session: AsyncSession,
+    user: User,
+    task_id: uuid.UUID,
+    *,
+    request: Request | None = None,
+) -> dict[str, Any]:
+    """HR sends one IT task to CGB Helpdesk now: one that failed when the plan
+    started (no helpdesk account then, the helpdesk down), or that never went.
+
+    The outcome is written on the task, as when the plan started; a refusal is
+    returned, not raised, so the task still carries why. The caller commits.
+    """
+    from app.services.onboarding import helpdesk_tasks
+    from app.services.products import data as products_data
+
+    task, plan = await _task_and_plan(session, user, task_id)
+    if not can_manage(user, plan):
+        raise permissions.forbidden(
+            "Only HR sends onboarding work to the helpdesk, and not on their own plan."
+        )
+    if task.owner_type is not OnboardingOwnerType.IT:
+        raise _conflict(f"'{task.title}' is not an IT task; only IT tasks go to the helpdesk.")
+    if task.status is not OnboardingTaskStatus.PENDING:
+        raise _conflict(f"'{task.title}' is already {task.status.value}.")
+    ticket = helpdesk_tasks.ticket_state(task)
+    if ticket["state"] == "sent":
+        raise _conflict(
+            f"'{task.title}' is already in CGB Helpdesk"
+            + (f" as ticket #{ticket['ref']}." if ticket["ref"] else ".")
+        )
+    employee = await session.get(Employee, plan.employee_id)
+    if employee is None:
+        raise _TASK_NOT_FOUND
+    user.has_reports = await has_direct_reports(session, user)
+    try:
+        return await helpdesk_tasks.send_again(session, user, plan, employee, task, request=request)
+    except products_data.ProductUnavailableError as exc:
+        raise _conflict(str(exc)) from exc
 
 
 async def skip_task(

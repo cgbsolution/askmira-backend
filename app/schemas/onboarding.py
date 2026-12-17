@@ -273,6 +273,16 @@ class TaskRead(BaseModel):
     can_reupload: bool = False
     #: Whether the caller may skip, reassign or re-date it (HR).
     can_manage: bool
+    #: An IT task's CGB Helpdesk ticket: "sent" (see `helpdesk_ticket`), "failed"
+    #: (see `helpdesk_problem`), or null (not an IT task, or never sent).
+    helpdesk_state: Literal["sent", "failed"] | None = None
+    #: The ticket's number in the helpdesk, once sent.
+    helpdesk_ticket: str | None = None
+    #: Why the helpdesk did not take it, in its words.
+    helpdesk_problem: str | None = None
+    #: Whether the caller may send it to the helpdesk now (HR; a pending IT task not
+    #: sent yet or that failed, with the helpdesk linked).
+    can_send_to_helpdesk: bool = False
 
 
 class PlanDetail(PlanRead):

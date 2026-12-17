@@ -488,6 +488,18 @@ async def download_document(
     )
 
 
+@router.post("/tasks/{task_id}/helpdesk", response_model=TaskRead, dependencies=HR_ONLY)
+async def send_task_to_helpdesk(
+    task_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
+) -> TaskRead:
+    """Send one IT task to CGB Helpdesk now (`can_send_to_helpdesk`): one that failed
+    when the plan started, or never went. The task's `helpdesk_state` says how it went.
+    """
+    await onboarding.send_task_to_helpdesk(session, user, task_id, request=request)
+    await session.commit()
+    return await _task_read(session, user, task_id)
+
+
 @router.post("/tasks/{task_id}/skip", response_model=TaskRead, dependencies=HR_ONLY)
 async def skip_task(
     task_id: uuid.UUID,

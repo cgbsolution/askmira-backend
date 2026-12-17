@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -49,7 +50,7 @@ from app.services import audit
 from app.services.products import data as products
 from app.services.products.catalogue import PRODUCTS
 
-__all__ = ["drain", "send_after_commit", "send_it_tasks"]
+__all__ = ["drain", "send_after_commit", "send_again", "send_it_tasks", "ticket_state"]
 
 logger = logging.getLogger("askmira.onboarding.helpdesk")
 
@@ -197,6 +198,64 @@ def _note(task: OnboardingTask, line: str) -> None:
 def _already_tried(task: OnboardingTask) -> bool:
     """The task carries its ticket, or the note that it could not be sent."""
     return BRAND in (task.description or "")
+
+
+_SENT = re.compile(
+    rf"In {re.escape(BRAND)} as ticket #(?P<ref>[^\s.]+)\.|Sent to {re.escape(BRAND)}\."
+)
+_FAILED = re.compile(
+    rf"Not sent to {re.escape(BRAND)} \((?P<reason>.*)\)\. Raise it there by hand\."
+)
+
+
+def ticket_state(task: OnboardingTask) -> dict[str, str | None]:
+    """Where an IT task stands with the helpdesk, from the note sending left on it.
+
+    ``state`` is "sent" (with the ticket's number when the helpdesk gave one),
+    "failed" (with the helpdesk's reason), or None: not an IT task, the helpdesk
+    not linked when the plan started, or not tried yet. The last note wins, so a
+    task sent again after a failure reads as sent.
+    """
+    none: dict[str, str | None] = {"state": None, "ref": None, "reason": None}
+    if task.owner_type is not OnboardingOwnerType.IT or not task.description:
+        return none
+    last: dict[str, str | None] = none
+    for line in task.description.splitlines():
+        if sent := _SENT.search(line):
+            last = {"state": "sent", "ref": sent.group("ref"), "reason": None}
+        elif failed := _FAILED.search(line):
+            last = {"state": "failed", "ref": None, "reason": failed.group("reason")}
+    return last
+
+
+def _drop_failures(task: OnboardingTask) -> None:
+    """Take the "not sent" notes off a task about to be sent again."""
+    kept = [line for line in (task.description or "").split("\n\n") if not _FAILED.search(line)]
+    task.description = "\n\n".join(kept).strip() or None
+
+
+async def send_again(
+    session: AsyncSession,
+    user: User,
+    plan: OnboardingPlan,
+    employee: Employee,
+    task: OnboardingTask,
+    *,
+    request: Request | None = None,
+) -> dict[str, Any]:
+    """Send one IT task to the helpdesk now: one that failed, or that never went.
+
+    Its old "not sent" note is replaced by the outcome. The caller commits.
+    """
+    before = task.description
+    _drop_failures(task)
+    result = await send_it_tasks(session, user, plan, employee, [task], request=request)
+    if result is None:
+        task.description = before
+        raise products.ProductUnavailableError(
+            f"{BRAND} is not linked to your workspace, or you have no access to it."
+        )
+    return result["tickets"][0]
 
 
 async def send_it_tasks(
