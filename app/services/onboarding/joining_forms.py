@@ -127,7 +127,7 @@ register_event(
     SUBMITTED_EVENT,
     "{candidate_name} sent their joining form",
     "{candidate_name} ({candidate_email}) filled in the {form_name} on {submitted_on}.\n\n"
-    "Add them from Onboarding → Add employees → Joining forms: their details fill the "
+    "Add them from Onboarding → Joining forms → Add as joiner: their details fill the "
     "form for you.\n\n{answers}",
 )
 
