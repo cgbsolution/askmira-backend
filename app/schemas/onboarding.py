@@ -11,7 +11,7 @@ import uuid
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.employee import EmploymentStatus
 from app.models.onboarding import (
@@ -137,6 +137,13 @@ class TemplateRead(BaseModel):
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def _check_item_lists(value: dict[uuid.UUID, list[str]]) -> dict[uuid.UUID, list[str]]:
+    for listed in value.values():
+        if len(listed) > 30 or any(len(i) > 80 for i in listed):
+            raise ValueError("List at most 30 items, each up to 80 characters.")
+    return value
+
+
 class PlanCreate(BaseModel):
     employee_id: uuid.UUID
     template_id: uuid.UUID
@@ -147,6 +154,14 @@ class PlanCreate(BaseModel):
     #: fresher's previous-employment documents, a laptop for someone who has one.
     #: Left-out IT tasks raise no helpdesk ticket. At least one task must stay.
     skip_task_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
+    #: What IT is to hand over, per IT task (template task id): "Laptop", "Charger".
+    #: Listed on the task and in its helpdesk ticket.
+    it_items: dict[uuid.UUID, list[str]] = Field(default_factory=dict, max_length=20)
+
+    @field_validator("it_items")
+    @classmethod
+    def _short_item_lists(cls, value: dict[uuid.UUID, list[str]]) -> dict[uuid.UUID, list[str]]:
+        return _check_item_lists(value)
 
 
 class JoinerCreate(BaseModel):
@@ -162,6 +177,9 @@ class JoinerCreate(BaseModel):
     buddy_employee_id: uuid.UUID | None = None
     #: The checklist's tasks unticked for this joiner (see PlanCreate).
     skip_task_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
+    #: What IT is to hand over, per IT task (template task id): "Laptop", "Charger".
+    #: Listed on the task and in its helpdesk ticket.
+    it_items: dict[uuid.UUID, list[str]] = Field(default_factory=dict, max_length=20)
     #: Admins only: a login linked to the record, at the work email.
     create_login: bool = False
     send_welcome_email: bool = True
@@ -180,6 +198,9 @@ class JoinerCreate(BaseModel):
             raise ValueError("A buddy is named on a checklist. Choose a checklist too.")
         if self.skip_task_ids and self.template_id is None:
             raise ValueError("Tasks are left out of a checklist. Choose a checklist too.")
+        if self.it_items and self.template_id is None:
+            raise ValueError("Items are listed on a checklist's IT task. Choose a checklist too.")
+        _check_item_lists(self.it_items)
         return self
 
 

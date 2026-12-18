@@ -50,7 +50,20 @@ from app.services import audit
 from app.services.products import data as products
 from app.services.products.catalogue import PRODUCTS
 
-__all__ = ["drain", "send_after_commit", "send_again", "send_it_tasks", "ticket_state"]
+__all__ = [
+    "BRAND",
+    "PRODUCT",
+    "categories_of",
+    "drain",
+    "drop_failures",
+    "pick_category",
+    "send_after_commit",
+    "send_again",
+    "send_it_tasks",
+    "state_of",
+    "ticket_state",
+    "with_items",
+]
 
 logger = logging.getLogger("askmira.onboarding.helpdesk")
 
@@ -119,12 +132,18 @@ _SETUP_WORDS = ("new", "create", "setup", "set up", "provision", "onboard", "joi
 _FAULT_WORDS = ("issue", "repair", "reset", "problem", "broken", "fault", "error")
 
 
-def _sub(subs: list[str], own: tuple[str, ...], topic: _Topic, named: str) -> str:
-    """The sub category for setting this up: what the task names, for someone new."""
+def _sub(
+    subs: list[str],
+    own: tuple[str, ...],
+    topic: _Topic,
+    named: str,
+    purpose: tuple[str, ...] = _SETUP_WORDS,
+) -> str:
+    """The sub category for this: what the task names, for its purpose (someone new)."""
     usable = [s for s in subs if not any(w in s.lower() for w in _FAULT_WORDS)]
     for wanted in (
-        # "New Laptop" for a laptop task, over "Laptop Issue".
-        lambda s: any(w in s for w in own) and any(w in s for w in _SETUP_WORDS),
+        # "New Laptop" for a laptop task, over "Laptop Issue"; "Deactivate email" on exit.
+        lambda s: any(w in s for w in own) and any(w in s for w in purpose),
         # "VPN" for a VPN task, over "Email".
         lambda s: any(w in s for w in own),
     ):
@@ -135,7 +154,10 @@ def _sub(subs: list[str], own: tuple[str, ...], topic: _Topic, named: str) -> st
 
 
 def _match(
-    categories: dict[str, list[str]], topic: _Topic, own: tuple[str, ...] = ()
+    categories: dict[str, list[str]],
+    topic: _Topic,
+    own: tuple[str, ...] = (),
+    purpose: tuple[str, ...] = _SETUP_WORDS,
 ) -> tuple[str, str] | None:
     """The first category (or sub category) to carry one of the task's own words, then
     one of the topic's."""
@@ -143,29 +165,75 @@ def _match(
         for name, subs in categories.items():
             named = next((s for s in subs if word in s.lower()), "")
             if word in name.lower() or named:
-                return name, _sub(subs, own, topic, named)
+                return name, _sub(subs, own, topic, named, purpose)
     return None
+
+
+def pick_category(
+    categories: dict[str, list[str]],
+    texts: tuple[str, ...],
+    *,
+    purpose: tuple[str, ...] = _SETUP_WORDS,
+    fallback: _Topic = _ONBOARDING,
+) -> tuple[str, str] | None:
+    """The category (and sub category) that fits an IT task best.
+
+    By the first of ``texts`` that names something (its title, then its
+    instructions): a laptop under hardware, an email under email or access, in
+    the sub category for its ``purpose`` (setting up, or taking away on exit).
+    Failing that, the ``fallback`` topic; failing that, the first category.
+    """
+    for text in texts:
+        said = text.lower()
+        for topic in _TOPICS:
+            own = tuple(word for word in topic.task_words if word in said)
+            if own:
+                found = _match(categories, topic, own, purpose)
+                if found:
+                    return found
+    return _match(categories, fallback, (), purpose) or next(
+        ((name, "") for name in categories), None
+    )
 
 
 def _pick_category(
     categories: dict[str, list[str]], task: OnboardingTask | None = None
 ) -> tuple[str, str] | None:
-    """The category (and sub category) that fits this IT task best.
+    """The category for a joiner's IT task: what it names, set up for someone new."""
+    texts = (task.title, task.description or "") if task is not None else ()
+    return pick_category(categories, texts)
 
-    By its title first (then its instructions): a laptop under hardware, an
-    email under email or access. Failing that, whatever fits setting up a new
-    joiner; failing that, the helpdesk's first category.
-    """
-    if task is not None:
-        for text in (task.title, task.description or ""):
-            said = text.lower()
-            for topic in _TOPICS:
-                own = tuple(word for word in topic.task_words if word in said)
-                if own:
-                    found = _match(categories, topic, own)
-                    if found:
-                        return found
-    return _match(categories, _ONBOARDING) or next(((name, "") for name in categories), None)
+
+def categories_of(options: dict[str, Any]) -> dict[str, list[str]]:
+    """The helpdesk's ticket categories and their sub categories, from its options."""
+    return {
+        str(c.get("name")): [str(s) for s in c.get("sub_categories") or []]
+        for c in options.get("categories") or []
+        if isinstance(c, dict) and c.get("name")
+    }
+
+
+#: How the things to hand over (or collect) sit in an IT task's instructions.
+ITEMS_LABEL = "Items:"
+
+
+def with_items(text: str | None, items: list[str], *, limit: int | None = None) -> str | None:
+    """``text`` with the list of items appended ("Items: Laptop, Charger"), within ``limit``."""
+    clean = [" ".join(i.split())[:80] for i in items if i and i.strip()]
+    clean = list(dict.fromkeys(clean))
+    if not clean:
+        return text
+    # A list already there (the checklist's own) is replaced, not repeated.
+    kept = [part for part in (text or "").split("\n\n") if not part.strip().startswith(ITEMS_LABEL)]
+    head = "\n\n".join(kept).rstrip()
+    line = f"{ITEMS_LABEL} {', '.join(clean)}"
+    if limit is not None:
+        room = limit - len(head) - (2 if head else 0)
+        if room < len(ITEMS_LABEL) + 4:
+            return text
+        if len(line) > room:
+            line = line[: room - 1].rstrip(", ") + "…"
+    return f"{head}\n\n{line}" if head else line
 
 
 def _subject(employee: Employee, joining: date, task: OnboardingTask) -> str:
@@ -208,6 +276,27 @@ _FAILED = re.compile(
 )
 
 
+def state_of(text: str | None) -> dict[str, str | None]:
+    """Where a task stands with the helpdesk, from the notes sending left in ``text``.
+
+    "sent" (with the ticket's number when the helpdesk gave one), "failed" (with
+    its reason), or None. The last note wins.
+    """
+    last: dict[str, str | None] = {"state": None, "ref": None, "reason": None}
+    for line in (text or "").splitlines():
+        if sent := _SENT.search(line):
+            last = {"state": "sent", "ref": sent.group("ref"), "reason": None}
+        elif failed := _FAILED.search(line):
+            last = {"state": "failed", "ref": None, "reason": failed.group("reason")}
+    return last
+
+
+def drop_failures(text: str | None) -> str | None:
+    """``text`` without its "not sent" notes: for a task about to be sent again."""
+    kept = [part for part in (text or "").split("\n\n") if not _FAILED.search(part)]
+    return "\n\n".join(kept).strip() or None
+
+
 def ticket_state(task: OnboardingTask) -> dict[str, str | None]:
     """Where an IT task stands with the helpdesk, from the note sending left on it.
 
@@ -216,22 +305,14 @@ def ticket_state(task: OnboardingTask) -> dict[str, str | None]:
     not linked when the plan started, or not tried yet. The last note wins, so a
     task sent again after a failure reads as sent.
     """
-    none: dict[str, str | None] = {"state": None, "ref": None, "reason": None}
-    if task.owner_type is not OnboardingOwnerType.IT or not task.description:
-        return none
-    last: dict[str, str | None] = none
-    for line in task.description.splitlines():
-        if sent := _SENT.search(line):
-            last = {"state": "sent", "ref": sent.group("ref"), "reason": None}
-        elif failed := _FAILED.search(line):
-            last = {"state": "failed", "ref": None, "reason": failed.group("reason")}
-    return last
+    if task.owner_type is not OnboardingOwnerType.IT:
+        return {"state": None, "ref": None, "reason": None}
+    return state_of(task.description)
 
 
 def _drop_failures(task: OnboardingTask) -> None:
     """Take the "not sent" notes off a task about to be sent again."""
-    kept = [line for line in (task.description or "").split("\n\n") if not _FAILED.search(line)]
-    task.description = "\n\n".join(kept).strip() or None
+    task.description = drop_failures(task.description)
 
 
 async def send_again(
@@ -303,11 +384,7 @@ async def send_it_tasks(
         options = await products.ask(session, user, PRODUCT, "options", {})
     except products.ProductUnavailableError as exc:
         return {"tickets": [await refused(task, str(exc)) for task in it]}
-    categories = {
-        str(c.get("name")): [str(s) for s in c.get("sub_categories") or []]
-        for c in options.get("categories") or []
-        if isinstance(c, dict) and c.get("name")
-    }
+    categories = categories_of(options)
 
     results: list[dict[str, Any]] = []
     for task in it:

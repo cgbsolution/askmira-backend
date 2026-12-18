@@ -52,7 +52,8 @@ from app.services import audit
 from app.services.arrears import service as arrears_service
 from app.services.documents import service as documents_service
 from app.services.documents.indian_numbers import group_indian
-from app.services.exit_workflow import statement
+from app.services.exit_workflow import helpdesk_tickets, statement
+from app.services.exit_workflow.helpdesk_tickets import title_of
 from app.services.filings import support
 from app.services.notifications.dispatch import notify, register_event
 
@@ -168,7 +169,8 @@ async def require_item_permission(
         raise permissions.forbidden("This is your own exit. Somebody else signs its clearance off.")
     if not await can_update_item(session, user, item, record):
         raise permissions.forbidden(
-            f"The {item.department} item '{item.description}' is signed off by its owner or HR."
+            f"The {item.department} item '{title_of(item.description)}' is signed off "
+            "by its owner or HR."
         )
     return record
 
@@ -441,14 +443,32 @@ async def list_clearance(
         user,
         {uid for item in items for uid in (item.owner_user_id, item.cleared_by_user_id) if uid},
     )
+    linked = False
+    if any(helpdesk_tickets.is_it_item(item) for item in items):
+        tenant = await session.get(Tenant, user.tenant_id)
+        linked = bool(tenant and (tenant.linked_products or {}).get(helpdesk_tickets.PRODUCT))
     out = []
     for item in items:
+        ticket = helpdesk_tickets.ticket_state(item)
         out.append(
             {
                 "id": item.id,
                 "exit_record_id": item.exit_record_id,
                 "department": item.department,
-                "description": item.description,
+                "description": helpdesk_tickets.title_of(item.description),
+                "items": helpdesk_tickets.items_of(item.description),
+                "helpdesk_state": ticket["state"],
+                "helpdesk_ticket": ticket["ref"],
+                "helpdesk_problem": ticket["reason"],
+                # HR can send an IT item that failed, or never went, to the helpdesk.
+                "can_send_to_helpdesk": (
+                    linked
+                    and helpdesk_tickets.is_it_item(item)
+                    and item.status is ClearanceStatus.PENDING
+                    and ticket["state"] != "sent"
+                    and permissions.is_hr(user)
+                    and record.status is not ExitStatus.CANCELLED
+                ),
                 "is_mandatory": item.is_mandatory,
                 "status": item.status,
                 "recovery_amount": _amount(item.recovery_amount),
@@ -1006,7 +1026,7 @@ async def settlement_sources(
         },
         "clearance_recovery": sum((_amount(item.recovery_amount) for item in recovering), ZERO),
         "clearance_basis": "; ".join(
-            f"{item.department}: {item.description} ({_amount(item.recovery_amount)})"
+            f"{item.department}: {title_of(item.description)} ({_amount(item.recovery_amount)})"
             for item in recovering
         )
         or "Nothing to recover from clearance.",

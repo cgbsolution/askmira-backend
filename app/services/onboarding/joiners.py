@@ -115,6 +115,7 @@ async def add_joiner(
                 template_id=payload.template_id,
                 buddy_employee_id=payload.buddy_employee_id,
                 skip_task_ids=payload.skip_task_ids,
+                it_items=payload.it_items,
             ),
             request=request,
         )

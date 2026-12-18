@@ -7,8 +7,8 @@ employee record its answer fills.
 
 **Sending** creates a request: a copy of the form as it is now, a random token
 (only its SHA-256 is kept) and the people copied on the answers. The email
-carries the link `<portal>/joining/<token>`; it opens without a login for 14
-days. Sending again makes a new token, so an older email's link stops working.
+carries the link `<portal>/joining/<token>`; it opens without a login for 2
+days (LINK_DAYS). Sending again makes a new token, so an older email's link stops working.
 
 **The link** (`public_form`, `submit`) shows the form and takes the answers.
 GET changes nothing (mail scanners open links). The answers are checked as the
@@ -106,7 +106,7 @@ __all__ = [
 
 logger = logging.getLogger("askmira.joining_forms")
 
-LINK_DAYS = 14
+LINK_DAYS = 2
 MAX_FILES_PER_FORM = 40
 READ_LIMIT = Limit("joining_form_read", 120, 600)
 SUBMIT_LIMIT = Limit("joining_form_submit", 10, 600)
@@ -187,12 +187,59 @@ def _template_read(row: JoiningFormTemplate) -> dict[str, Any]:
     }
 
 
+#: Fingerprints of earlier standard forms (see `_fingerprint`). A workspace whose
+#: standard form still matches one exactly, so HR never edited it, is moved to
+#: the current one. An edited form is left as HR made it. Forms already sent
+#: keep the questions they were sent with.
+_EARLIER_DEFAULTS = {
+    "525c29504c6acd04a0a1d0260723ddc58e895a4d11ca45a8067a3bbac8b631b6": (
+        "before Dec 2026 (62 fields)"
+    ),
+    "0ee6e24693ed60ceb8a096e0dfc1ab816f7405f672a75dc9295c269eecdd1acc": (
+        "with ten steps (56 fields)"
+    ),
+}
+
+
+def _fingerprint(fields: Any) -> str:
+    text = json.dumps(fields, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+async def _upgrade_default(session: AsyncSession, user: User) -> None:
+    """Move an unedited standard form to the current standard questions."""
+    rows = await session.scalars(
+        tenant_scoped(select(JoiningFormTemplate), JoiningFormTemplate, user).where(
+            JoiningFormTemplate.is_default.is_(True)
+        )
+    )
+    for row in rows:
+        was = _EARLIER_DEFAULTS.get(_fingerprint(row.fields))
+        if was is None:
+            continue
+        row.fields = catalogue.normalise_fields(catalogue.DEFAULT_TEMPLATE["fields"])
+        await session.flush()
+        await audit.record(
+            session,
+            tenant_id=user.tenant_id,
+            action=AuditAction.UPDATE,
+            entity_type="joining_form_template",
+            entity_id=row.id,
+            actor=user,
+            summary=(
+                f"Updated the standard joining form from the version {was} "
+                f"({len(row.fields)} fields)"
+            ),
+        )
+
+
 async def _ensure_default(session: AsyncSession, user: User) -> None:
     """The standard joining form, installed the first time HR looks."""
     count = await session.scalar(
         tenant_scoped(select(func.count(JoiningFormTemplate.id)), JoiningFormTemplate, user)
     )
     if count:
+        await _upgrade_default(session, user)
         return
     # Two first looks at once must not install it twice.
     await session.execute(
@@ -543,7 +590,7 @@ async def send(
 async def resend(
     session: AsyncSession, user: User, request_id: uuid.UUID, *, request: Request | None = None
 ) -> tuple[JoiningFormRequest, str]:
-    """A new link (the old one stops working) and fourteen more days."""
+    """A new link (the old one stops working) and LINK_DAYS (2) more days."""
     permissions.require_hr(user, detail="Only HR sends joining forms.")
     row = await _request_row(session, user, request_id)
     if _state(row) not in {"sent", "expired"}:

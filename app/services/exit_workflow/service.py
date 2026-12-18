@@ -41,7 +41,10 @@ from app.models.exit_workflow import (
 from app.models.user import User
 from app.services import audit
 from app.services.assets import exit_hooks as asset_exit_hooks
+from app.services.exit_workflow import helpdesk_tickets
 from app.services.exit_workflow import settlement as settlement_engine
+from app.services.exit_workflow.helpdesk_tickets import title_of
+from app.services.onboarding.helpdesk_tasks import with_items
 
 __all__ = [
     "clear_item",
@@ -82,9 +85,15 @@ async def initiate_exit(
     approved_last_working_day: date | None = None,
     notice_period_days: int | None = None,
     reason: str | None = None,
+    skip_template_ids: list[uuid.UUID] | None = None,
+    it_items: dict[uuid.UUID, list[str]] | None = None,
     request: Request | None = None,
 ) -> ExitRecord:
     """Open an exit and instantiate the tenant's clearance checklist.
+
+    HR may leave checklist items out for this one exit (`skip_template_ids`) and
+    list what IT is to collect on an IT item (`it_items`, by checklist item). With
+    CGB Helpdesk linked, each IT item becomes its own ticket once this is saved.
 
     The notice shortfall is computed here rather than at settlement, so the
     employee can see it during their notice period instead of discovering it on
@@ -112,6 +121,8 @@ async def initiate_exit(
         approved_last_working_day=approved_last_working_day,
         notice_period_days=notice_period_days,
         reason=reason,
+        skip_template_ids=skip_template_ids,
+        it_items=it_items,
         request=request,
     )
     # Opened by HR or the line manager, so accepted as it is opened. Only an
@@ -119,7 +130,25 @@ async def initiate_exit(
     record.accepted_at = datetime.now(UTC)
     record.accepted_by_user_id = user.id
     await session.flush()
+    # Accepted, so IT's items go to the helpdesk now, as whoever opened it.
+    await raise_it_tickets_after_commit(session, user, record)
     return record
+
+
+async def raise_it_tickets_after_commit(
+    session: AsyncSession, user: User, record: ExitRecord
+) -> None:
+    """Once this transaction commits, raise a helpdesk ticket for each IT clearance item."""
+    items = (
+        await session.scalars(
+            tenant_scoped(
+                select(ClearanceItem).where(ClearanceItem.exit_record_id == record.id),
+                ClearanceItem,
+                user,
+            )
+        )
+    ).all()
+    helpdesk_tickets.send_after_commit(session, user, record, list(items))
 
 
 def notice_shortfall(notice_days: int, resignation_date: date, last_day: date | None) -> int:
@@ -148,6 +177,8 @@ async def open_exit(
     reason: str | None = None,
     initiated_by_employee: bool = False,
     employee_comments: str | None = None,
+    skip_template_ids: list[uuid.UUID] | None = None,
+    it_items: dict[uuid.UUID, list[str]] | None = None,
     request: Request | None = None,
 ) -> ExitRecord:
     """The exit itself, once the caller is known to be allowed to open it.
@@ -217,13 +248,34 @@ async def open_exit(
             )
         )
     ).all()
+    skipped = set(skip_template_ids or ())
+    unknown = (skipped | set(it_items or {})) - {t.id for t in templates}
+    if unknown:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "Some checklist items chosen are not on the exit checklist. Reload and try again."
+            ),
+        )
+    templates = [t for t in templates if t.id not in skipped]
     for template in templates:
+        description = template.description
+        listed = (it_items or {}).get(template.id)
+        if listed:
+            description = (
+                with_items(
+                    description,
+                    listed,
+                    limit=helpdesk_tickets.DESCRIPTION_LIMIT - helpdesk_tickets.NOTE_ROOM,
+                )
+                or description
+            )
         session.add(
             ClearanceItem(
                 tenant_id=user.tenant_id,
                 exit_record_id=record.id,
                 department=template.department,
-                description=template.description,
+                description=description,
                 is_mandatory=template.is_mandatory,
                 owner_role=template.owner_role,
                 owner_user_id=template.owner_user_id,
@@ -254,6 +306,7 @@ async def open_exit(
             "notice_period_days": notice_days,
             "notice_shortfall_days": shortfall,
             "clearance_items": len(templates),
+            "left_out": len(skipped),
         },
         request=request,
     )
@@ -331,7 +384,7 @@ async def clear_item(
         entity_type="clearance_item",
         entity_id=item.id,
         summary=(
-            f"{item.department} clearance '{item.description}' marked "
+            f"{item.department} clearance '{title_of(item.description)}' marked "
             f"{outcome.value}"
             f"{f' with {recovery_amount} to recover' if recovery_amount else ''}"
         ),
@@ -430,7 +483,7 @@ async def compute_settlement(
 
     outstanding = await outstanding_clearances(session, user, exit_id)
     if outstanding:
-        names = ", ".join(f"{i.department}: {i.description}" for i in outstanding[:3])
+        names = ", ".join(f"{i.department}: {title_of(i.description)}" for i in outstanding[:3])
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -453,7 +506,7 @@ async def compute_settlement(
     ).all()
     asset_recovery = sum((Decimal(str(item.recovery_amount)) for item in cleared), start=ZERO)
     recovery_sources = [
-        f"{item.department}: {item.description} ({item.recovery_amount})"
+        f"{item.department}: {title_of(item.description)} ({item.recovery_amount})"
         for item in cleared
         if Decimal(str(item.recovery_amount)) > ZERO
     ]

@@ -19,6 +19,7 @@ can correct it then rather than HR finding it out later.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -109,6 +110,15 @@ def _pincode(value: str) -> str:
     return value
 
 
+def _person_name(value: str) -> str:
+    """Letters only, in any script, with spaces and . ' - between words: no digits or symbols.
+    Vowel signs (Devanagari matras and the like) are marks, not letters, so they count too."""
+    ok = lambda ch: ch.isalpha() or unicodedata.category(ch).startswith("M") or ch in " .'-"  # noqa: E731
+    if not any(ch.isalpha() for ch in value) or not all(ok(ch) for ch in value):
+        raise ValueError("Use letters only: no numbers or symbols.")
+    return value
+
+
 def _identifier(check):
     def run(value: str) -> str:
         try:
@@ -182,7 +192,13 @@ _TARGETS: list[Target] = [
     Target("alternate_phone", "Alternate phone", "Personal details", "phone"),
     *_address("permanent_address", "Permanent"),
     *_address("current_address", "Current"),
-    Target("emergency_contact.name", "Emergency contact — name", "Emergency contact", "text"),
+    Target(
+        "emergency_contact.name",
+        "Emergency contact — name",
+        "Emergency contact",
+        "text",
+        check=_person_name,
+    ),  # fmt: skip
     Target("emergency_contact.phone", "Emergency contact — phone", "Emergency contact", "phone"),
     Target(
         "emergency_contact.relationship",
@@ -470,8 +486,11 @@ def _f(
     }
 
 
-_P, _PA, _TA = "Personal details", "Permanent address", "Temporary address"
-_C, _E, _W = "Contact", "Education", "Previous employment"
+# One step of the form per section. Personal and contact details are one step,
+# both addresses are one ("Same as permanent address" sits between them), and
+# the declaration closes the Documents step rather than being a step alone.
+_P, _A = "Personal & contact details", "Address"
+_E, _W = "Education", "Previous employment"
 _B, _S, _D = "Bank details", "PF & ESI details", "Documents"
 
 DEFAULT_TEMPLATE: dict[str, Any] = {
@@ -490,42 +509,60 @@ DEFAULT_TEMPLATE: dict[str, Any] = {
         _f("father_name", "Father's name (as per PAN)", _P, saves_to="father_name", required=True),
         _f("mother_name", "Mother's name", _P, saves_to="mother_name"),
         _f("blood_group", "Blood group", _P, saves_to="blood_group"),
-        _f("permanent_address", "Address", _PA, saves_to="permanent_address.line1", required=True),
-        _f("permanent_city", "City", _PA, saves_to="permanent_address.city", required=True),
-        _f("permanent_state", "State", _PA, saves_to="permanent_address.state", required=True),
-        _f(
-            "permanent_pincode",
-            "ZIP code",
-            _PA,
-            saves_to="permanent_address.pincode",
-            required=True,
-        ),  # fmt: skip
-        _f(
-            "temporary_address",
-            "Address",
-            _TA,
-            saves_to="current_address.line1",
-            help="Where you live now, if it is not your permanent address.",
-        ),  # fmt: skip
-        _f("temporary_city", "City", _TA, saves_to="current_address.city"),
-        _f("temporary_state", "State", _TA, saves_to="current_address.state"),
-        _f("temporary_pincode", "ZIP code", _TA, saves_to="current_address.pincode"),
-        _f("phone", "Phone number", _C, saves_to="phone", required=True),
-        _f("email", "Email", _C, saves_to="personal_email", required=True),
+        _f("phone", "Phone number", _P, saves_to="phone", required=True),
+        _f("email", "Email", _P, saves_to="personal_email", required=True),
         _f(
             "emergency_contact_name",
             "Emergency contact name",
-            _C,
+            _P,
             saves_to="emergency_contact.name",
             required=True,
         ),  # fmt: skip
         _f(
             "emergency_contact_phone",
             "Emergency contact phone number",
-            _C,
+            _P,
             saves_to="emergency_contact.phone",
             required=True,
         ),  # fmt: skip
+        _f(
+            "permanent_address",
+            "Permanent address",
+            _A,
+            saves_to="permanent_address.line1",
+            required=True,
+        ),  # fmt: skip
+        _f(
+            "permanent_city",
+            "Permanent — city",
+            _A,
+            saves_to="permanent_address.city",
+            required=True,
+        ),  # fmt: skip
+        _f(
+            "permanent_state",
+            "Permanent — state",
+            _A,
+            saves_to="permanent_address.state",
+            required=True,
+        ),  # fmt: skip
+        _f(
+            "permanent_pincode",
+            "Permanent — PIN code",
+            _A,
+            saves_to="permanent_address.pincode",
+            required=True,
+        ),  # fmt: skip
+        _f(
+            "temporary_address",
+            "Current address",
+            _A,
+            saves_to="current_address.line1",
+            help="Where you live now. Tick “Same as permanent address” if you live there.",
+        ),  # fmt: skip
+        _f("temporary_city", "Current — city", _A, saves_to="current_address.city"),
+        _f("temporary_state", "Current — state", _A, saves_to="current_address.state"),
+        _f("temporary_pincode", "Current — PIN code", _A, saves_to="current_address.pincode"),
         _f(
             "highest_education",
             "Highest education",
@@ -552,14 +589,9 @@ DEFAULT_TEMPLATE: dict[str, Any] = {
         _f("previous_designation", "Designation", _W, saves_to="previous_employment.designation"),
         _f("previous_from", "From", _W, saves_to="previous_employment.from_date"),
         _f("previous_to", "To", _W, saves_to="previous_employment.to_date"),
-        _f("reporting_manager_name", "Immediate reporting manager — name", _W),
-        _f(
-            "reporting_manager_phone", "Immediate reporting manager — contact no.", _W, type="phone"
-        ),  # fmt: skip
-        _f("reporting_manager_email", "Immediate reporting manager — email ID", _W, type="email"),
-        _f("hr_manager_name", "HR manager — name", _W),
-        _f("hr_manager_phone", "HR manager — contact no.", _W, type="phone"),
-        _f("hr_manager_email", "HR manager — email ID", _W, type="email"),
+        _f("hr_manager_name", "HR — name", _W),
+        _f("hr_manager_phone", "HR — contact no.", _W, type="phone"),
+        _f("hr_manager_email", "HR — email ID", _W, type="email"),
         _f(
             "last_drawn_salary", "Last drawn salary", _W, type="number", help="Monthly, in rupees."
         ),  # fmt: skip
@@ -588,13 +620,6 @@ DEFAULT_TEMPLATE: dict[str, Any] = {
         _f("uan", "UAN number", _S, saves_to="uan", help="Leave empty if you have never had PF."),
         _f("esi_number", "ESI number", _S, saves_to="esi_number"),
         _f(
-            "doc_offer_letter",
-            "Signed copy of your offer letter / contract",
-            _D,
-            saves_to="document.offer_letter",
-            help="Upon receiving the offer letter.",
-        ),  # fmt: skip
-        _f(
             "doc_identity",
             "Proof of identification (passport, driving licence, voter card or birth certificate)",
             _D,
@@ -603,12 +628,8 @@ DEFAULT_TEMPLATE: dict[str, Any] = {
         _f("doc_aadhaar", "Aadhaar card", _D, saves_to="document.id_proof"),
         _f("doc_pan", "PAN card", _D, saves_to="document.id_proof"),
         _f("doc_form16", "Completed tax forms (Form 16)", _D, saves_to="document.tax"),
-        _f(
-            "doc_payslips",
-            "Last 3 months' payslips and bank statement",
-            _D,
-            saves_to="document.payslip",
-        ),  # fmt: skip
+        _f("doc_payslips", "Last 3 months' payslips", _D, saves_to="document.payslip"),
+        _f("doc_bank_statement", "Last 3 months' bank statement", _D, saves_to="document.bank"),
         _f(
             "doc_education",
             "All educational documents (10th, 12th, graduation and post-graduation)",
@@ -627,33 +648,15 @@ DEFAULT_TEMPLATE: dict[str, Any] = {
             _D,
             saves_to="document.experience",
         ),  # fmt: skip
-        _f("doc_cheque", "Cancelled cheque", _D, saves_to="document.bank"),
+        _f("doc_cheque", "Cancelled cheque / passbook", _D, saves_to="document.bank"),
         _f("doc_police", "Police verification certificate", _D, saves_to="document.other"),
         _f("doc_photo", "Passport-size photo", _D, saves_to="document.other"),
         _f("doc_resume", "Updated resume", _D, saves_to="document.other"),
         _f(
-            "doc_work_authorisation",
-            "Work authorisation documents (if applicable)",
-            _D,
-            saves_to="document.other",
-        ),  # fmt: skip
-        _f(
-            "doc_address_proof",
-            "Proof of address (e.g. utility bill, rental agreement)",
-            _D,
-            saves_to="document.address_proof",
-        ),  # fmt: skip
-        _f(
-            "doc_other",
-            "Other documents mentioned in your offer letter",
-            _D,
-            saves_to="document.other",
-        ),  # fmt: skip
-        _f(
             "declaration",
             "I confirm that all the information I have given is accurate, and I "
             "understand the importance of complying with HR requirements and regulations.",
-            "Declaration",
+            _D,
             type="consent",
             required=True,
         ),  # fmt: skip
