@@ -1025,6 +1025,8 @@ async def start_plan(
         raise _conflict(f"The checklist '{template.name}' has no tasks yet. Add some first.")
     left_out = _left_out(template, template_tasks, payload.skip_task_ids)
     template_tasks = [t for t in template_tasks if t.id not in {s.id for s in left_out}]
+    if set(payload.it_items) - {t.id for t in template_tasks}:
+        raise _unprocessable("Items are listed for a task that is not on the checklist.")
 
     joining_date = payload.joining_date or employee.date_of_joining
     if joining_date is None:
@@ -1110,6 +1112,8 @@ async def start_plan(
     session.add(plan)
     await session.flush()
 
+    from app.services.onboarding import helpdesk_tasks
+
     created: list[OnboardingTask] = []
     for index, source in enumerate(template_tasks):
         owner_user_id = source.owner_user_id if source.owner_user_id in live_named else None
@@ -1118,7 +1122,10 @@ async def start_plan(
             plan_id=plan.id,
             template_task_id=source.id,
             title=source.title,
-            description=source.description,
+            # What IT is to hand over, listed on the task and so in its ticket.
+            description=helpdesk_tasks.with_items(
+                source.description, payload.it_items.get(source.id, [])
+            ),
             owner_type=source.owner_type,
             assignee_user_id=rules.resolve_assignee(source.owner_type, owner_user_id, ctx),
             due_date=rules.due_date_for(joining_date, source.due_offset_days),

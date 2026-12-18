@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.deps import CurrentUser, DbSession, require_roles
 from app.models.exit_workflow import (
@@ -26,7 +26,13 @@ from app.models.exit_workflow import (
 )
 from app.models.user import UserRole
 from app.schemas.payroll_ops import IssuedDocumentRead
-from app.services.exit_workflow import clearance_tasks, interviews, operations, resignation
+from app.services.exit_workflow import (
+    clearance_tasks,
+    helpdesk_tickets,
+    interviews,
+    operations,
+    resignation,
+)
 from app.services.exit_workflow import service as exit_service
 from app.services.exit_workflow import settlement as settlement_engine
 from app.services.filings import support
@@ -50,6 +56,18 @@ class ExitCreate(BaseModel):
     approved_last_working_day: date | None = None
     notice_period_days: int | None = Field(default=None, ge=0, le=365)
     reason: str | None = Field(default=None, max_length=2000)
+    #: Checklist items (clearance templates) left out for this one exit.
+    skip_template_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
+    #: What IT is to collect, per checklist item: "Laptop", "Charger", "ID card".
+    it_items: dict[uuid.UUID, list[str]] = Field(default_factory=dict, max_length=20)
+
+    @field_validator("it_items")
+    @classmethod
+    def _short_lists(cls, value: dict[uuid.UUID, list[str]]) -> dict[uuid.UUID, list[str]]:
+        for listed in value.values():
+            if len(listed) > 30 or any(len(i) > 80 for i in listed):
+                raise ValueError("List at most 30 items, each up to 80 characters.")
+        return value
 
 
 class ExitRead(BaseModel):
@@ -155,6 +173,13 @@ class ClearanceItemRead(BaseModel):
     #: it recovers the asset's current book value.
     asset_assignment_id: uuid.UUID | None = None
     can_update: bool
+    #: What IT is to collect, listed when the exit was started (IT items).
+    items: list[str] = []
+    #: An IT item's CGB Helpdesk ticket: "sent" (with its number), "failed" (why), or None.
+    helpdesk_state: Literal["sent", "failed"] | None = None
+    helpdesk_ticket: str | None = None
+    helpdesk_problem: str | None = None
+    can_send_to_helpdesk: bool = False
 
 
 class ClearanceTaskRead(BaseModel):
@@ -441,6 +466,8 @@ async def create_exit(
         approved_last_working_day=payload.approved_last_working_day,
         notice_period_days=payload.notice_period_days,
         reason=payload.reason,
+        skip_template_ids=payload.skip_template_ids,
+        it_items=payload.it_items,
         request=request,
     )
     await session.commit()
@@ -615,6 +642,25 @@ async def list_clearance(
     exit_id: uuid.UUID, user: CurrentUser, session: DbSession
 ) -> list[ClearanceItemRead]:
     """HR, the leaver's reporting line, the leaver, or a named owner of one of its items."""
+    return [
+        ClearanceItemRead(**row) for row in await operations.list_clearance(session, user, exit_id)
+    ]
+
+
+@router.post(
+    "/exits/clearance/{item_id}/helpdesk",
+    response_model=list[ClearanceItemRead],
+    dependencies=[Depends(require_roles(*HR_ROLES))],
+)
+async def send_clearance_item_to_helpdesk(
+    item_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
+) -> list[ClearanceItemRead]:
+    """HR sends an IT exit item to CGB Helpdesk: one that failed, or never went.
+
+    Answers with the exit's checklist as it now stands."""
+    item = await helpdesk_tickets.send_item_to_helpdesk(session, user, item_id, request=request)
+    exit_id = item.exit_record_id
+    await session.commit()
     return [
         ClearanceItemRead(**row) for row in await operations.list_clearance(session, user, exit_id)
     ]

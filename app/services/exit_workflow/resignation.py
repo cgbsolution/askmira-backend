@@ -39,6 +39,7 @@ from app.services.exit_workflow import operations
 from app.services.exit_workflow.service import (
     notice_shortfall,
     open_exit,
+    raise_it_tickets_after_commit,
     status_for_shortfall,
 )
 from app.services.notifications.dispatch import notify, register_event
@@ -383,6 +384,8 @@ async def accept(
             )
         ).all()
     )
+    # Accepted: IT's exit items go to the helpdesk now, as the person accepting.
+    await raise_it_tickets_after_commit(session, user, record)
     if logins:
         await notify(
             session,

@@ -29,6 +29,7 @@ from app.models.exit_workflow import (
     ExitStatus,
 )
 from app.models.user import User
+from app.services.exit_workflow.helpdesk_tickets import title_of
 
 __all__ = ["inbox_items", "my_tasks"]
 
@@ -89,7 +90,7 @@ async def my_tasks(session: AsyncSession, user: User) -> list[dict[str, Any]]:
                 "last_working_day": record.approved_last_working_day
                 or record.requested_last_working_day,
                 "department": item.department,
-                "description": item.description,
+                "description": title_of(item.description),
                 "is_mandatory": item.is_mandatory,
                 "owner_role": item.owner_role,
                 "created_at": item.created_at,
@@ -105,7 +106,7 @@ async def inbox_items(session: AsyncSession, user: User) -> list[dict[str, Any]]
     return [
         {
             "id": item.id,
-            "title": f"Clearance: {item.department}, {item.description}",
+            "title": f"Clearance: {item.department}, {title_of(item.description)}",
             "subject_name": employee.full_name,
             "detail": "Mandatory" if item.is_mandatory else "Optional",
             "submitted_at": item.created_at,
