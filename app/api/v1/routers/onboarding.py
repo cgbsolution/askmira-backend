@@ -197,7 +197,7 @@ async def get_joining_form(
 async def resend_joining_form(
     request_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
 ) -> JoiningSent:
-    """A new link for fourteen more days; the older email's link stops working."""
+    """A new link for two more days; the older email's link stops working."""
     row, token = await joining_forms.resend(session, user, request_id, request=request)
     await session.commit()
     return await _sent(session, user, row, token)
