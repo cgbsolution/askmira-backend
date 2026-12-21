@@ -496,9 +496,8 @@ _B, _S, _D = "Bank details", "PF & ESI details", "Documents"
 DEFAULT_TEMPLATE: dict[str, Any] = {
     "name": "Employee joining form",
     "intro": (
-        "Welcome! Please fill in your joining details below. Fields marked * are required. "
-        "All information you give is treated confidentially and in accordance with "
-        "applicable privacy laws."
+        "Please fill in your joining details. Fields marked * are required.\n"
+        "Your information is kept confidential, in line with privacy laws."
     ),
     "fields": [
         _f("full_name", "Full name (as per PAN card)", _P, saves_to="full_name", required=True),
