@@ -695,6 +695,12 @@ TABLES: dict[str, TableClassification] = {
     "clearance_items": _p(EMP, "organisational"),
     "onboarding_plans": _p(EMP, "organisational"),
     "onboarding_tasks": _p(EMP, "organisational"),
+    "ticket_emails": _p(
+        EMP,
+        "communication",
+        # email_error: a mail server's refusal can name the address it refused.
+        {"to_email": "identity", "cc_emails": "identity", "email_error": "identity"},
+    ),
     "issued_letters": _p(EMP, "documents"),
     # ── Recruitment ─────────────────────────────────────────────────────────
     "candidates": _p(

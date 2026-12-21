@@ -664,6 +664,7 @@ from app.models.tax import (
     WindowType,
 )
 from app.models.tenant import Tenant, TenantPlan
+from app.models.ticket_email import TicketEmail
 from app.models.timesheets import (
     HourlyRate,
     Project,
@@ -1237,6 +1238,7 @@ __all__ = [
     "TenantPlan",
     "TenantSessionPolicy",
     "TenantWhatsAppSettings",
+    "TicketEmail",
     "Timesheet",
     "TimesheetEntry",
     "TimesheetStatus",

@@ -53,6 +53,24 @@ ENDPOINTS: dict[str, str] = {
         "scoped:_act: through products.data, signed use=act, as the caller; the helpdesk "
         "accepts a reply only on a ticket the caller may open."
     ),
+    "GET /products/helpdesk/tickets/{ticket_id}/emails": (
+        "scoped:_context: the helpdesk opens the ticket for the caller first, or refuses; "
+        "the task and its emails are read within the caller's workspace."
+    ),
+    "POST /products/helpdesk/tickets/{ticket_id}/emails": (
+        "scoped:_may_send: a ticket the helpdesk opens for the caller, and only the people "
+        "in the conversation: who gave the task, who does it, whoever was written to, or HR. "
+        "Marking the task done with it (_may_finish) is its assignee's, the ticket's holder's "
+        "or HR's; never the new joiner's."
+    ),
+    "POST /products/helpdesk/tickets/{ticket_id}/emails/{email_id}/send": (
+        "scoped:_may_resend: a ticket the helpdesk opens for the caller, and only whoever "
+        "wrote the message, or HR."
+    ),
+    "GET /products/helpdesk/tickets/{ticket_id}/emails/{email_id}/files/{index}": (
+        "scoped:_context: files on a ticket the helpdesk opens for the caller; each download "
+        "is audited."
+    ),
     # ── Notifications ───────────────────────────────────────────────────────
     "GET /notifications/unread-count": "own: the caller's own unread count.",
     "GET /oauth/authorize/details": (

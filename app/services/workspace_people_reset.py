@@ -82,6 +82,7 @@ WIPE_TABLES: frozenset[str] = frozenset(
         "payslips",
         "probation_reviews",
         "punch_exemptions",
+        "ticket_emails",
     }
 )
 

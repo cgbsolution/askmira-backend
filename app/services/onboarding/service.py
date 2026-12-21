@@ -687,13 +687,17 @@ def _is_joiner(user: User, plan: OnboardingPlan) -> bool:
     return user.employee_id is not None and user.employee_id == plan.employee_id
 
 
+def is_open(plan: OnboardingPlan, task: OnboardingTask) -> bool:
+    """Still to do, on a plan still running."""
+    return (
+        plan.status is OnboardingPlanStatus.IN_PROGRESS
+        and task.status is OnboardingTaskStatus.PENDING
+    )
+
+
 def can_complete(user: User, plan: OnboardingPlan, task: OnboardingTask) -> bool:
     """Whether this caller may mark this task done (or upload for it)."""
-    if plan.status is not OnboardingPlanStatus.IN_PROGRESS:
-        return False
-    if task.status is not OnboardingTaskStatus.PENDING:
-        return False
-    return _may_act_on(user, plan, task)
+    return is_open(plan, task) and _may_act_on(user, plan, task)
 
 
 def _may_act_on(user: User, plan: OnboardingPlan, task: OnboardingTask) -> bool:
@@ -1351,7 +1355,7 @@ async def _maybe_complete_plan(
     return True
 
 
-async def _mark_done(
+async def mark_done(
     session: AsyncSession,
     user: User,
     plan: OnboardingPlan,
@@ -1402,7 +1406,7 @@ async def complete_task(
         raise _unprocessable(
             f"'{task.title}' is completed by generating the form and acknowledging it."
         )
-    await _mark_done(session, user, plan, task, note=note, request=request)
+    await mark_done(session, user, plan, task, note=note, request=request)
     return task
 
 
@@ -1517,7 +1521,7 @@ async def form_acknowledged(session: AsyncSession, user: User, letter_id: uuid.U
     )
     if plan is None:
         return
-    await _mark_done(session, user, plan, task, note="Signed by acknowledgement.", request=None)
+    await mark_done(session, user, plan, task, note="Signed by acknowledgement.", request=None)
 
 
 async def send_task_to_helpdesk(
@@ -1815,7 +1819,7 @@ async def upload_for_task(
             await session.delete(previous)
             await session.flush()
         else:
-            await _mark_done(
+            await mark_done(
                 session, user, plan, task, note=None, document_id=document.id, request=request
             )
         await session.commit()

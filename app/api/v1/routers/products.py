@@ -3,13 +3,15 @@ portal, reading its records as portal pages, and raising and answering helpdesk 
 
 from __future__ import annotations
 
-from typing import Any, Literal
+import uuid
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, File, Form, Query, Request, Response, UploadFile
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from app.core.deps import CurrentUser, DbSession
-from app.services.products import helpdesk, views
+from app.services import uploads
+from app.services.products import helpdesk, ticket_emails, views
 from app.services.products import service as products
 
 router = APIRouter(prefix="/products", tags=["products"])
@@ -122,3 +124,74 @@ async def reply_on_helpdesk_ticket(
 ) -> dict[str, Any]:
     """Write on a ticket's conversation as the caller."""
     return await helpdesk.reply(session, user, ticket_id, payload.message, request=request)
+
+
+# ── The conversation by email about the onboarding task a ticket is for ──────
+
+
+@router.get("/helpdesk/tickets/{ticket_id}/emails")
+async def helpdesk_ticket_emails(
+    ticket_id: str, user: CurrentUser, session: DbSession
+) -> dict[str, Any]:
+    """The emails sent from this ticket, and what the caller may do: write, finish the task."""
+    return await ticket_emails.read(session, user, ticket_id)
+
+
+@router.post("/helpdesk/tickets/{ticket_id}/emails", status_code=201)
+async def send_helpdesk_ticket_email(
+    ticket_id: str,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+    message: Annotated[str, Form(min_length=1, max_length=3500)],
+    kind: Annotated[Literal["conversation", "task"], Form()] = "conversation",
+    to: Annotated[EmailStr | None, Form()] = None,
+    cc: Annotated[list[EmailStr] | None, Form(max_length=ticket_emails.MAX_CC)] = None,
+    files: Annotated[list[UploadFile] | None, File(max_length=ticket_emails.MAX_FILES)] = None,
+) -> dict[str, Any]:
+    """Email the other side of the conversation, and put the message on the ticket.
+
+    `kind` "task" marks the onboarding task done with the message. `to` counts only
+    when AskMiraa does not know who the other side is.
+    """
+    return await ticket_emails.send(
+        session,
+        user,
+        ticket_id,
+        message=message,
+        to=str(to) if to else None,
+        cc=[str(address) for address in cc or []],
+        files=[
+            (file.filename, await uploads.read_file(file, session, user.tenant_id))
+            for file in files or []
+        ],
+        finish=kind == "task",
+        request=request,
+    )
+
+
+@router.post("/helpdesk/tickets/{ticket_id}/emails/{email_id}/send")
+async def resend_helpdesk_ticket_email(
+    ticket_id: str, email_id: uuid.UUID, user: CurrentUser, session: DbSession, request: Request
+) -> dict[str, Any]:
+    """Send an email that did not go."""
+    return await ticket_emails.send_again(session, user, ticket_id, email_id, request=request)
+
+
+@router.get("/helpdesk/tickets/{ticket_id}/emails/{email_id}/files/{index}")
+async def helpdesk_ticket_email_file(
+    ticket_id: str,
+    email_id: uuid.UUID,
+    index: int,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> Response:
+    name, mime, data = await ticket_emails.download(
+        session, user, ticket_id, email_id, index, request=request
+    )
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
