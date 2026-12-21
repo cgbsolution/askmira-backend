@@ -106,6 +106,11 @@ class OutboundMessage:
     subject: str | None
     body: str
     event_key: str
+    # Email only: people copied, visible to everyone on the message.
+    cc: tuple[str, ...] = ()
+    # Email only: the same word on every message of a conversation, so a mail
+    # client shows them as one thread.
+    thread: str | None = None
     # WhatsApp only: the approved Meta template and its ordered parameters.
     whatsapp_template_name: str | None = None
     whatsapp_parameters: list[str] | None = None
@@ -454,6 +459,12 @@ class SmtpEmailAdapter(ChannelAdapter):
             or any(ch in address for ch in "\r\n,;")
         ):
             raise PermanentFailure(f"'{address}' is not a usable email address. Not retrying.")
+        # A copy that could not be an address is left out, never a header of its own.
+        copied = [
+            cc
+            for cc in message.cc
+            if "@" in cc and cc != address and not any(ch in cc for ch in "\r\n,;<> ")
+        ]
         if self._smtp_factory is None and _under_test_suite():
             raise PermanentFailure(
                 "Refusing to send real email from the test suite. Inject an SMTP factory "
@@ -468,6 +479,12 @@ class SmtpEmailAdapter(ChannelAdapter):
             else self._from_address
         )
         email["To"] = address
+        if copied:
+            email["Cc"] = ", ".join(copied)
+        if message.thread and message.thread.isalnum():
+            root = f"<{message.thread}@{self._from_address.rsplit('@', 1)[-1]}>"
+            email["In-Reply-To"] = root
+            email["References"] = root
         email["Subject"] = subject[:250]
         message_id = make_msgid(domain=self._from_address.rsplit("@", 1)[-1])
         email["Message-ID"] = message_id

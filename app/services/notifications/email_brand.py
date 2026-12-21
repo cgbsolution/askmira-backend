@@ -148,8 +148,9 @@ def portal_url() -> str:
 
 
 #: `joiner`: someone sent a joining form, before they have a login.
+#: `ticket`: someone written to, or copied, about a helpdesk ticket.
 #: `joining_copy`: someone copied on the answers a joiner sent.
-Audience = Literal["employee", "candidate", "admin", "letter", "joiner", "joining_copy"]
+Audience = Literal["employee", "candidate", "admin", "letter", "joiner", "joining_copy", "ticket"]
 #: Audiences with no login of their own: no "open AskMiraa" button.
 _NO_PORTAL: frozenset[str] = frozenset({"candidate", "letter", "joiner", "joining_copy"})
 
@@ -163,6 +164,8 @@ def _reason(audience: Audience, company: str) -> str:
         return f"You are receiving this because you are joining {company}."
     if audience == "joining_copy":
         return f"You are receiving this because {company} copied you on a new joiner's form."
+    if audience == "ticket":
+        return f"You are receiving this because someone at {company} wrote to you about a ticket."
     if audience == "admin":
         return f"You are receiving this because you manage {company}'s AskMiraa workspace."
     return (
