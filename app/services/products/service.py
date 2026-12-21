@@ -34,6 +34,12 @@ from app.services.products.tokens import launch_token
 ACTIVE = "active"
 DISABLED = "disabled"
 
+#: What my_roles calls somebody in the IT department whom the helpdesk's people sync does
+#: not name (it leaves its own super admins out). For the menu only: it lists the tickets
+#: assigned to them. The helpdesk is never told it, and still decides what it answers.
+IT_DEPARTMENT = "it_department"
+_IT_DEPARTMENT_NAMES = {"it", "information technology"}
+
 # Never offered to a product as "the company's domain": anyone can have an address there.
 _PUBLIC_MAIL = {
     "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "outlook.com", "hotmail.com",
@@ -416,6 +422,18 @@ async def my_roles(session: AsyncSession, user: User) -> dict[str, str]:
         role = (row.member_roles or {}).get(email)
         if role and row.product in PRODUCTS:
             out[row.product] = str(role)[:60]
+    if (
+        "helpdesk" not in out
+        and user.employee_id is not None
+        and any(row.product == "helpdesk" for row in rows)
+    ):
+        department = await session.scalar(
+            tenant_scoped(select(Department.name), Department, user)
+            .join(Employee, Employee.department_id == Department.id)
+            .where(tenant_filter(Employee, user.tenant_id), Employee.id == user.employee_id)
+        )
+        if (department or "").strip().lower() in _IT_DEPARTMENT_NAMES:
+            out["helpdesk"] = IT_DEPARTMENT
     return out
 
 

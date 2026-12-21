@@ -20,7 +20,8 @@ router = APIRouter(prefix="/products", tags=["products"])
 @router.get("/roles/me")
 async def my_product_roles(user: CurrentUser, session: DbSession) -> dict[str, dict[str, str]]:
     """The caller's role in each linked product that keeps its own (Saleinx, ProcureFlow) or
-    names its IT team (the helpdesk): what the portal's menu offers them there."""
+    names its IT team (the helpdesk, or else the IT department here): what the portal's menu
+    offers them there."""
     return {"roles": await products.my_roles(session, user)}
 
 

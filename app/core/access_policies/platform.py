@@ -25,7 +25,8 @@ ENDPOINTS: dict[str, str] = {
     # ── Linked products ─────────────────────────────────────────────────────
     "GET /products/roles/me": (
         "scoped:my_roles: only the caller's own role in each linked product, found by the "
-        "email on their token among their own workspace's links (tenant_scoped)."
+        "email on their token among their own workspace's links (tenant_scoped), and whether "
+        "their own employee record is in the IT department."
     ),
     "POST /products/{product}/launch": (
         "own: signs the caller in to the product as themselves (identity from the token); "
