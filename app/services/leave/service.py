@@ -223,7 +223,12 @@ async def probation_months(session: AsyncSession, user: User) -> int:
 
 def accrual_start_for(employee: Employee, leave_type: LeaveType, months: int) -> date | None:
     """The day this person starts earning this leave type."""
-    return engine.accrual_start(employee.date_of_joining, months, exempt=leave_type.is_statutory)
+    return engine.accrual_start(
+        employee.date_of_joining,
+        months,
+        exempt=leave_type.is_statutory,
+        probation_end=employee.probation_end_date,
+    )
 
 
 def probation_until_for(
@@ -232,7 +237,9 @@ def probation_until_for(
     """The day leave starts, while this person is still on probation for it."""
     if leave_type is not None and leave_type.is_statutory:
         return None
-    return engine.on_probation_until(employee.date_of_joining, months, today)
+    return engine.on_probation_until(
+        employee.date_of_joining, months, today, probation_end=employee.probation_end_date
+    )
 
 
 async def comp_off_lapses_at_year_end(session: AsyncSession, user: User) -> bool:

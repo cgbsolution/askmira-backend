@@ -196,3 +196,22 @@ def test_history_entries_add_up_to_the_balance() -> None:
     entries = schedule_from(total_at, year=2026, as_of=date(2026, 11, 13), joined_on=start)
     assert sum(amount for _, amount in entries) == Decimal("2.50")
     assert entries[0][0] == date(2026, 11, 10), "dated the day probation ended"
+
+
+def test_an_extended_probation_holds_leave_back_until_it_ends() -> None:
+    joined, extended = date(2026, 8, 5), date(2027, 2, 5)
+    assert accrual_start(joined, 3, probation_end=extended) == extended
+    assert on_probation_until(joined, 3, date(2026, 12, 22), probation_end=extended) == extended
+    assert on_probation_until(joined, 3, extended, probation_end=extended) is None
+
+
+def test_a_probation_end_date_never_brings_leave_forward_or_starts_a_wait() -> None:
+    joined = date(2026, 11, 16)
+    assert accrual_start(joined, 3, probation_end=date(2026, 12, 1)) == date(2027, 2, 16)
+    # A workspace that does not hold leave back ignores it.
+    assert accrual_start(joined, 0, probation_end=date(2027, 5, 16)) == joined
+    assert (
+        on_probation_until(joined, 0, date(2026, 12, 22), probation_end=date(2027, 5, 16)) is None
+    )
+    # Maternity and other statutory leave are never held back.
+    assert accrual_start(joined, 3, exempt=True, probation_end=date(2027, 5, 16)) == joined

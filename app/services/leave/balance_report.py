@@ -84,13 +84,15 @@ def _team(user: User, visible: set[uuid.UUID] | None) -> set[uuid.UUID] | None:
 
 
 def _on_probation(months: int, today: date) -> Any:
-    """SQL for "still on probation today": joined less than `months` ago.
+    """SQL for "still on probation today": joined less than `months` ago, or a
+    probation end date (an extended probation) still ahead.
 
     Postgres adds months the way `engine.accrual_start` does (31 Aug + 6
     months is 28 Feb), so this and each row's own date agree.
     """
     return Employee.date_of_joining.is_not(None) & (
-        cast(Employee.date_of_joining + func.make_interval(0, months), Date) > today
+        (cast(Employee.date_of_joining + func.make_interval(0, months), Date) > today)
+        | (Employee.probation_end_date > today)
     )
 
 

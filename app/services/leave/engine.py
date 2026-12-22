@@ -339,24 +339,37 @@ def accrued_across(
 
 
 def accrual_start(
-    date_of_joining: date | None, probation_months: int, *, exempt: bool = False
+    date_of_joining: date | None,
+    probation_months: int,
+    *,
+    exempt: bool = False,
+    probation_end: date | None = None,
 ) -> date | None:
     """The day somebody starts earning leave.
 
     Their joining date, or — when the workspace holds leave back for probation —
     that many months after it. Statutory leave (maternity) is never held back:
     the law, not the company, decides who is entitled.
+
+    `probation_end` is the person's own probation end date. When it is later
+    (their probation was extended), leave waits for it too; it never brings the
+    start forward, and it counts only where the workspace holds leave back.
     """
     if date_of_joining is None or exempt or probation_months <= 0:
         return date_of_joining
-    return date_of_joining + relativedelta(months=probation_months)
+    start = date_of_joining + relativedelta(months=probation_months)
+    return max(start, probation_end) if probation_end is not None else start
 
 
 def on_probation_until(
-    date_of_joining: date | None, probation_months: int, today: date
+    date_of_joining: date | None,
+    probation_months: int,
+    today: date,
+    *,
+    probation_end: date | None = None,
 ) -> date | None:
     """The day leave starts, while somebody is still on probation; None after it."""
-    start = accrual_start(date_of_joining, probation_months)
+    start = accrual_start(date_of_joining, probation_months, probation_end=probation_end)
     if start is None or probation_months <= 0 or start <= today:
         return None
     return start
