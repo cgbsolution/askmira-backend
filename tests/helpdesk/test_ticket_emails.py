@@ -13,6 +13,7 @@ from typing import ClassVar
 
 import pytest
 
+from app.models.exit_workflow import ClearanceOwnerRole, ClearanceStatus, ExitStatus
 from app.models.onboarding import (
     OnboardingOwnerType,
     OnboardingPlanStatus,
@@ -47,6 +48,26 @@ def context(**task):
     }
     plan = SimpleNamespace(status=OnboardingPlanStatus.IN_PROGRESS, employee_id=uuid.uuid4())
     return tc._Context(ticket={}, ticket_id=uuid.uuid4(), task=SimpleNamespace(**fields), plan=plan)
+
+
+def exit_context(**item):
+    """A ticket the exit checklist raised for a leaver's IT item."""
+    fields = {
+        "id": uuid.uuid4(),
+        "description": "Laptop and charger\n\nIn CGB Helpdesk as ticket #EC52CE29.",
+        "owner_role": ClearanceOwnerRole.HR.value,
+        "owner_user_id": None,
+        "status": ClearanceStatus.PENDING,
+        "cleared_at": None,
+        "cleared_by_user_id": None,
+        **item,
+    }
+    record = SimpleNamespace(
+        status=ExitStatus.NOTICE_PERIOD, employee_id=uuid.uuid4(), accepted_by_user_id=None
+    )
+    return tc._Context(
+        ticket={}, ticket_id=uuid.uuid4(), item=SimpleNamespace(**fields), exit=record
+    )
 
 
 def people(assigner=None, holder=None, doer=None) -> tc._People:
@@ -223,3 +244,99 @@ async def test_an_email_that_did_not_go_is_never_called_sent(emailing) -> None:
     row = await run(fails=RuntimeError("boom"))
     assert row.emailed_at is None and "boom" not in row.email_error
     assert sent == []
+
+
+# ── A leaver's IT item from the exit checklist ─────────────────────────────
+
+
+def test_an_exit_items_ticket_is_work_to_write_about() -> None:
+    found = exit_context()
+    assert found.has_work and found.title == "Laptop and charger"
+    assert found.employee_id == found.exit.employee_id
+    assert found.is_open and found.done is None
+
+
+def test_on_an_exit_item_the_starter_hr_the_owner_and_the_holder_write() -> None:
+    starter, hr, it, owner, other = (
+        person(),
+        person(UserRole.ADMIN),
+        person(),
+        person(),
+        person(),
+    )
+    found = exit_context(owner_role=ClearanceOwnerRole.NAMED_USER.value, owner_user_id=owner.id)
+    assert tc._may_send(starter, found, people(assigner=starter))
+    assert tc._may_send(hr, found, people())
+    assert tc._may_send(it, found, people(holder=it))
+    assert tc._may_send(owner, found, people())
+    assert not tc._may_send(other, found, people(holder=it))
+
+
+@pytest.mark.parametrize("role", [UserRole.EMPLOYEE, UserRole.ADMIN])
+def test_the_leaver_neither_signs_off_nor_writes(role: UserRole) -> None:
+    leaver, found = person(role), exit_context()
+    found.exit.employee_id = leaver.employee_id
+    assert not tc._may_finish(leaver, found, people(holder=leaver))
+    assert not tc._may_send(leaver, found, people(holder=leaver))
+
+
+def test_hr_the_owner_and_the_holder_sign_an_exit_item_off_while_it_is_open() -> None:
+    hr, it, owner, other = person(UserRole.ADMIN), person(), person(), person()
+    found = exit_context(owner_role=ClearanceOwnerRole.NAMED_USER.value, owner_user_id=owner.id)
+    assert tc._may_finish(hr, found, people())
+    assert tc._may_finish(it, found, people(holder=it))
+    assert tc._may_finish(owner, found, people())
+    assert not tc._may_finish(other, found, people(holder=it))
+    # A reporting-manager owner is not a named user: no write access by that alone.
+    manager_item = exit_context(
+        owner_role=ClearanceOwnerRole.REPORTING_MANAGER.value, owner_user_id=other.id
+    )
+    assert not tc._may_finish(other, manager_item, people())
+    signed = exit_context(status=ClearanceStatus.CLEARED, cleared_at=datetime.now(UTC))
+    assert not tc._may_finish(hr, signed, people())
+    assert signed.done is not None
+    cancelled = exit_context()
+    cancelled.exit.status = ExitStatus.CANCELLED
+    assert not tc._may_finish(hr, cancelled, people())
+
+
+async def test_the_email_about_an_exit_item_names_the_leaver(monkeypatch) -> None:
+    sent: list[OutboundMessage] = []
+
+    class Adapter:
+        async def send(self, message: OutboundMessage) -> None:
+            sent.append(message)
+
+    async def adapter_for(*_: object):
+        return Adapter(), "tenant_smtp"
+
+    async def compose(*_: object, **kwargs: object):
+        return SimpleNamespace(text=kwargs["body"], html="<p></p>", images=())
+
+    async def names(*_: object):
+        return {}
+
+    async def get(_model: object, _id: object):
+        return SimpleNamespace(full_name="Gopal Pandey", employee_code="CDL26-789")
+
+    monkeypatch.setattr(tc.dispatch, "email_adapter_for", adapter_for)
+    monkeypatch.setattr(tc.email_brand, "compose", compose)
+    monkeypatch.setattr(tc, "_names", names)
+    row = SimpleNamespace(
+        id=uuid.uuid4(),
+        tenant_id=uuid.uuid4(),
+        sent_by_user_id=None,
+        created_at=datetime(2026, 12, 22, 11, tzinfo=UTC),
+        message="Please hand the laptop in on Friday",
+        files=[],
+        to_name="Sanjeev Kumar",
+        to_email="it@a.in",
+        cc_emails=["hr@a.in"],
+        emailed_at=None,
+        email_error=None,
+    )
+    await tc._email(SimpleNamespace(get=get), person(), exit_context(), row, [])
+    (message,) = sent
+    assert message.subject == "Laptop and charger: Gopal Pandey (CDL26-789)"
+    assert message.cc == ("hr@a.in",)
+    assert row.emailed_at is not None

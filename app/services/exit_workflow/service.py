@@ -54,6 +54,7 @@ __all__ = [
     "notice_shortfall",
     "open_exit",
     "revoke_access",
+    "sign_off",
     "status_for_shortfall",
 ]
 
@@ -342,6 +343,30 @@ async def clear_item(
     from app.services.exit_workflow.operations import require_item_permission
 
     await require_item_permission(session, user, item)
+    return await sign_off(
+        session,
+        user,
+        item,
+        outcome=outcome,
+        recovery_amount=recovery_amount,
+        waiver_reason=waiver_reason,
+        notes=notes,
+        request=request,
+    )
+
+
+async def sign_off(
+    session: AsyncSession,
+    user: User,
+    item: ClearanceItem,
+    *,
+    outcome: ClearanceStatus,
+    recovery_amount: Decimal = ZERO,
+    waiver_reason: str | None = None,
+    notes: str | None = None,
+    request: Request | None = None,
+) -> ClearanceItem:
+    """Record an item's outcome. Who may is the caller's to have checked."""
     if outcome is ClearanceStatus.PENDING:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

@@ -1,8 +1,9 @@
 """The emails people send each other from a linked helpdesk ticket.
 
 The ticket itself lives in the helpdesk and is never copied here. This row is
-AskMiraa's own: one message about the onboarding task a ticket was raised for,
-who wrote it, who it went to, its files, and whether the email went out.
+AskMiraa's own: one message about the work a ticket was raised for (a joiner's
+onboarding task or a leaver's IT clearance item, exactly one of them), who wrote
+it, who it went to, its files, and whether the email went out.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -20,14 +21,27 @@ from app.models.base import Base, TenantMixin, TimestampMixin, UUIDMixin
 
 
 class TicketEmail(Base, UUIDMixin, TenantMixin, TimestampMixin):
-    """One message of the conversation about a ticket's onboarding task."""
+    """One message of the conversation about a ticket's task or clearance item."""
 
     __tablename__ = "ticket_emails"
+    __table_args__ = (
+        CheckConstraint(
+            "num_nonnulls(task_id, clearance_item_id) = 1", name="ck_ticket_emails_one_subject"
+        ),
+    )
 
-    task_id: Mapped[uuid.UUID] = mapped_column(
+    #: A joiner's onboarding task, when onboarding raised the ticket.
+    task_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True),
         ForeignKey("onboarding_tasks.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
+        index=True,
+    )
+    #: A leaver's IT clearance item, when the exit checklist raised the ticket.
+    clearance_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("clearance_items.id", ondelete="CASCADE"),
+        nullable=True,
         index=True,
     )
     #: The ticket's id in the helpdesk.

@@ -1,10 +1,14 @@
 """Writing to each other by email from a helpdesk ticket.
 
-Onboarding raises one CGB Helpdesk ticket per IT task. The person who gave the
-task and the person doing it talk about it on the ticket's page, and every
+Onboarding raises one CGB Helpdesk ticket per IT task, and an exit raises one
+per IT item on the leaver's clearance checklist. Both are "the work" here: the
+person who gave it and the person doing it talk about it on the ticket's page,
+and every
 message is an email: to the other side, the sender on copy, with files, anyone
 else copied, and the earlier messages below it. One ticket is one thread in the
-inbox. The message goes on the ticket's own conversation too, for IT.
+inbox. The message goes on the ticket's own conversation too, for IT. Finishing
+the work marks the onboarding task done, or signs the clearance item off as
+cleared.
 
 **The message stands whether or not the email goes.** It is saved first; the
 email and the ticket follow the commit. An email that fails keeps its reason and
@@ -32,6 +36,13 @@ from app.core import permissions
 from app.core.deps import tenant_scoped
 from app.models.audit import AuditAction
 from app.models.employee import Employee
+from app.models.exit_workflow import (
+    ClearanceItem,
+    ClearanceOwnerRole,
+    ClearanceStatus,
+    ExitRecord,
+    ExitStatus,
+)
 from app.models.onboarding import (
     OnboardingOwnerType,
     OnboardingPlan,
@@ -42,6 +53,7 @@ from app.models.product_link import ProductLink
 from app.models.ticket_email import TicketEmail
 from app.models.user import User
 from app.services import audit, uploads
+from app.services.exit_workflow import helpdesk_tickets as exit_tickets
 from app.services.helpdesk.service import safe_file_name
 from app.services.notifications import dispatch, email_brand
 from app.services.notifications.adapters import (
@@ -84,7 +96,11 @@ _INDIA = ZoneInfo("Asia/Kolkata")
 
 @dataclass(slots=True)
 class _Context:
-    """One ticket, the onboarding task it was raised for, and the emails about it."""
+    """One ticket, the work it was raised for, and the emails about it.
+
+    The work is a joiner's onboarding `task` (on its `plan`) or a leaver's IT
+    clearance `item` (on its `exit`); at most one of the two.
+    """
 
     ticket: dict[str, Any]
     ticket_id: uuid.UUID
@@ -92,8 +108,57 @@ class _Context:
     messages: list[dict[str, Any]] = field(default_factory=list)
     task: OnboardingTask | None = None
     plan: OnboardingPlan | None = None
+    item: ClearanceItem | None = None
+    exit: ExitRecord | None = None
     #: Oldest first.
     rows: list[TicketEmail] = field(default_factory=list)
+
+    @property
+    def has_work(self) -> bool:
+        return self.task is not None or self.item is not None
+
+    @property
+    def title(self) -> str:
+        if self.task is not None:
+            return self.task.title
+        return exit_tickets.title_of(self.item.description) if self.item is not None else ""
+
+    @property
+    def employee_id(self) -> uuid.UUID | None:
+        """The joiner or the leaver the work is for."""
+        if self.plan is not None:
+            return self.plan.employee_id
+        return self.exit.employee_id if self.exit is not None else None
+
+    @property
+    def assignee_user_id(self) -> uuid.UUID | None:
+        """Whom AskMiraa itself gave the work to."""
+        if self.task is not None:
+            return self.task.assignee_user_id
+        if self.item is not None and self.item.owner_role == ClearanceOwnerRole.NAMED_USER.value:
+            return self.item.owner_user_id
+        return None
+
+    @property
+    def is_open(self) -> bool:
+        if self.task is not None:
+            return self.plan is not None and onboarding.is_open(self.plan, self.task)
+        return (
+            self.item is not None
+            and self.exit is not None
+            and self.item.status is ClearanceStatus.PENDING
+            and self.exit.status is not ExitStatus.CANCELLED
+        )
+
+    @property
+    def done(self) -> tuple[datetime, uuid.UUID | None] | None:
+        """When the work was finished, and by whom."""
+        task, item = self.task, self.item
+        if task is not None and task.status is OnboardingTaskStatus.DONE and task.completed_at:
+            return task.completed_at, task.completed_by_user_id
+        if item is not None and item.status is not ClearanceStatus.PENDING and item.cleared_at:
+            return item.cleared_at, item.cleared_by_user_id
+        return None
 
 
 def _refuse(code: int, detail: str) -> HTTPException:
@@ -121,27 +186,50 @@ async def _context(session: AsyncSession, user: User, ticket_id: str) -> _Contex
         )
     )
     tasks = [t for t in candidates.all() if helpdesk_tasks.state_of(t.description)["ref"] == ref]
-    if len(tasks) != 1:
-        return found
-    found.task = tasks[0]
-    found.plan = await session.scalar(
-        tenant_scoped(
-            select(OnboardingPlan).where(OnboardingPlan.id == found.task.plan_id),
-            OnboardingPlan,
-            user,
+    if len(tasks) == 1:
+        found.task = tasks[0]
+        found.plan = await session.scalar(
+            tenant_scoped(
+                select(OnboardingPlan).where(OnboardingPlan.id == found.task.plan_id),
+                OnboardingPlan,
+                user,
+            )
         )
-    )
+        mine = TicketEmail.task_id == found.task.id
+    elif not tasks and (item := await _exit_item(session, user, ref)) is not None:
+        found.item = item
+        found.exit = await session.scalar(
+            tenant_scoped(
+                select(ExitRecord).where(ExitRecord.id == item.exit_record_id), ExitRecord, user
+            )
+        )
+        mine = TicketEmail.clearance_item_id == item.id
+    else:
+        return found
     rows = await session.scalars(
         tenant_scoped(
-            select(TicketEmail)
-            .where(TicketEmail.task_id == found.task.id)
-            .order_by(TicketEmail.created_at, TicketEmail.id),
+            select(TicketEmail).where(mine).order_by(TicketEmail.created_at, TicketEmail.id),
             TicketEmail,
             user,
         )
     )
     found.rows = list(rows.all())
     return found
+
+
+async def _exit_item(session: AsyncSession, user: User, ref: str) -> ClearanceItem | None:
+    """The leaver's IT item whose ticket this is: sending left its number on the item."""
+    candidates = await session.scalars(
+        tenant_scoped(
+            select(ClearanceItem).where(
+                ClearanceItem.description.contains(f"ticket #{ref}.", autoescape=True)
+            ),
+            ClearanceItem,
+            user,
+        )
+    )
+    items = [i for i in candidates.all() if exit_tickets.ticket_state(i)["ref"] == ref]
+    return items[0] if len(items) == 1 else None
 
 
 async def _it_team(session: AsyncSession, user: User) -> set[str]:
@@ -175,11 +263,19 @@ async def _holder(session: AsyncSession, user: User, ticket: dict[str, Any]) -> 
     return fits[0] if len(fits) == 1 else None
 
 
-async def _assigner(session: AsyncSession, user: User, plan: OnboardingPlan) -> User | None:
-    """Who gave the task: whoever started the onboarding, else the first HR login."""
-    if plan.started_by_user_id:
+async def _assigner(session: AsyncSession, user: User, found: _Context) -> User | None:
+    """Who gave the work: whoever started the onboarding, or accepted the exit (and so
+    raised its tickets), else the first HR login."""
+    started = (
+        found.plan.started_by_user_id
+        if found.plan is not None
+        else found.exit.accepted_by_user_id
+        if found.exit is not None
+        else None
+    )
+    if started:
         starter = await session.scalar(
-            tenant_scoped(select(User).where(User.id == plan.started_by_user_id), User, user)
+            tenant_scoped(select(User).where(User.id == started), User, user)
         )
         if starter is not None and starter.is_active and starter.email:
             return starter
@@ -211,17 +307,17 @@ def _named(person: User) -> tuple[str, str]:
 
 
 async def _people(session: AsyncSession, user: User, found: _Context) -> _People:
-    if found.task is None or found.plan is None:
+    if found.employee_id is None or not found.has_work:
         return _People()
     people = _People(
-        assigner=await _assigner(session, user, found.plan),
+        assigner=await _assigner(session, user, found),
         holder=await _holder(session, user, found.ticket),
     )
     assigner = people.assigner
     assignee = None
-    if found.task.assignee_user_id:
+    if found.assignee_user_id:
         assignee = await session.scalar(
-            tenant_scoped(select(User).where(User.id == found.task.assignee_user_id), User, user)
+            tenant_scoped(select(User).where(User.id == found.assignee_user_id), User, user)
         )
     for person in (assignee, people.holder):
         if person is None or not person.is_active or not person.email:
@@ -245,15 +341,12 @@ def _other_side(user: User, people: _People) -> tuple[str, str] | None:
 
 
 def _is_joiner(user: User, found: _Context) -> bool:
-    return (
-        found.plan is not None
-        and user.employee_id is not None
-        and user.employee_id == found.plan.employee_id
-    )
+    """Whether the caller is the person the work is for: the joiner, or the leaver."""
+    return user.employee_id is not None and user.employee_id == found.employee_id
 
 
 def _may_send(user: User, found: _Context, people: _People) -> bool:
-    if found.task is None or found.ticket.get("can_reply") is False:
+    if not found.has_work or found.ticket.get("can_reply") is False:
         return False
     if people.assigner is not None and people.assigner.id == user.id:
         return True
@@ -262,13 +355,15 @@ def _may_send(user: User, found: _Context, people: _People) -> bool:
     mine = (user.email or "").lower()
     return (
         permissions.is_hr(user)
-        or found.task.assignee_user_id == user.id
+        or (found.assignee_user_id is not None and found.assignee_user_id == user.id)
         or (people.holder is not None and people.holder.id == user.id)
         or any(mine == row.to_email or mine in row.cc_emails for row in found.rows)
     )
 
 
 def _may_finish(user: User, found: _Context, people: _People) -> bool:
+    if found.item is not None:
+        return _may_clear(user, found, people)
     if found.task is None or found.plan is None:
         return False
     if onboarding.can_complete(user, found.plan, found.task):
@@ -280,6 +375,18 @@ def _may_finish(user: User, found: _Context, people: _People) -> bool:
         and people.holder.id == user.id
         and not _is_joiner(user, found)
         and onboarding.is_open(found.plan, found.task)
+    )
+
+
+def _may_clear(user: User, found: _Context, people: _People) -> bool:
+    """Who signs a leaver's IT item off from its ticket: as on the exit checklist (HR, or
+    the item's named owner), or the IT team member holding the ticket; never the leaver."""
+    if not found.is_open or _is_joiner(user, found):
+        return False
+    return (
+        permissions.is_hr(user)
+        or (found.assignee_user_id is not None and found.assignee_user_id == user.id)
+        or (people.holder is not None and people.holder.id == user.id)
     )
 
 
@@ -320,17 +427,17 @@ async def _suggested(session: AsyncSession, user: User, ticket: dict[str, Any]) 
 async def _view(
     session: AsyncSession, user: User, found: _Context, people: _People
 ) -> dict[str, Any]:
-    task = found.task
+    done = found.done
     ids = {row.sent_by_user_id for row in found.rows if row.sent_by_user_id}
-    if task is not None and task.completed_by_user_id:
-        ids.add(task.completed_by_user_id)
+    if done is not None and done[1]:
+        ids.add(done[1])
     names = await _names(session, user, ids)
     can_send = _may_send(user, found, people)
     to = _other_side(user, people) if can_send else None
     return {
-        "task": task.title if task else None,
-        "done": {"at": task.completed_at, "by": names.get(task.completed_by_user_id)}
-        if task is not None and task.status is OnboardingTaskStatus.DONE and task.completed_at
+        "task": found.title if found.has_work else None,
+        "done": {"at": done[0], "by": names.get(done[1]) if done[1] else None}
+        if done is not None
         else None,
         "can_finish": _may_finish(user, found, people),
         "can_send": can_send,
@@ -410,16 +517,18 @@ async def send(
         raise _refuse(422, f"Copy at most {MAX_CC} people.")
 
     found = await _context(session, user, ticket_id)
-    if found.task is None:
-        raise _refuse(409, "This ticket was not raised for an onboarding task.")
+    if not found.has_work:
+        raise _refuse(
+            409, "This ticket was not raised for an onboarding task or an exit checklist item."
+        )
     if found.ticket.get("can_reply") is False:
         raise _refuse(409, "This ticket is closed.")
     people = await _people(session, user, found)
     if not _may_send(user, found, people):
         raise permissions.forbidden("Only the people working on this task, or HR, can write here.")
     if finish and not _may_finish(user, found, people):
-        if found.plan is None or not onboarding.is_open(found.plan, found.task):
-            raise _refuse(409, f"'{found.task.title}' is no longer open.")
+        if not found.is_open:
+            raise _refuse(409, f"'{found.title}' is no longer open.")
         raise permissions.forbidden("Only the person doing this task, or HR, can mark it done.")
     recipient = _other_side(user, people)
     if recipient is None:
@@ -450,7 +559,8 @@ async def send(
             )
         row = TicketEmail(
             tenant_id=user.tenant_id,
-            task_id=found.task.id,
+            task_id=found.task.id if found.task is not None else None,
+            clearance_item_id=found.item.id if found.item is not None else None,
             ticket_id=found.ticket_id,
             sent_by_user_id=user.id,
             message=message,
@@ -461,9 +571,20 @@ async def send(
         )
         session.add(row)
         await session.flush()
-        if finish and found.plan is not None:
+        if finish and found.task is not None and found.plan is not None:
             await onboarding.mark_done(
                 session, user, found.plan, found.task, note=message, request=request
+            )
+        elif finish and found.item is not None:
+            from app.services.exit_workflow import service as exits
+
+            await exits.sign_off(
+                session,
+                user,
+                found.item,
+                outcome=ClearanceStatus.CLEARED,
+                notes=message,
+                request=request,
             )
         await audit.record(
             session,
@@ -477,7 +598,7 @@ async def send(
                 "files": len(stored),
                 "copied": len(row.cc_emails),
             },
-            summary=f"Wrote about '{found.task.title}' from its {helpdesk.BRAND} ticket",
+            summary=f"Wrote about '{found.title}' from its {helpdesk.BRAND} ticket",
             request=request,
         )
         await session.commit()
@@ -534,20 +655,21 @@ async def _email(
     session: AsyncSession, user: User, found: _Context, row: TicketEmail, contents: list[bytes]
 ) -> None:
     """Send one message and record how it went. Never raises: it is already saved."""
-    task, plan = found.task, found.plan
-    assert task is not None and plan is not None
+    assert found.has_work and found.employee_id is not None
+    title = found.title
     try:
-        employee = await session.get(Employee, plan.employee_id)
+        employee = await session.get(Employee, found.employee_id)
         ids = {r.sent_by_user_id for r in [*found.rows, row] if r.sent_by_user_id}
         names = await _names(session, user, ids)
-        whom = f"{employee.full_name} ({employee.employee_code})" if employee else "a new joiner"
+        nobody = "a new joiner" if found.task is not None else "a leaver"
+        whom = f"{employee.full_name} ({employee.employee_code})" if employee else nobody
         # The same on every message, or a mail client starts a new thread.
-        subject = f"{task.title}: {whom}"
+        subject = f"{title}: {whom}"
         lines = [f"{names.get(row.sent_by_user_id) or 'Someone'} wrote:", "", row.message]
         if row.files:
             lines += ["", "Attached: " + ", ".join(f["name"] for f in row.files)]
-        if task.status is OnboardingTaskStatus.DONE:
-            lines += ["", f"The task '{task.title}' is done."]
+        if found.done is not None:
+            lines += ["", f"The task '{title}' is done."]
         lines += _history(found, names, row)
         portal = email_brand.portal_url().rstrip("/")
         page = f"{portal}/linked/{helpdesk.PRODUCT}/tickets/{found.ticket_id}"
