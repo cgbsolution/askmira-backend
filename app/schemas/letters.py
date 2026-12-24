@@ -6,7 +6,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.models.documents import FieldSource, LetterCategory, LetterStatus
 from app.models.user import UserRole
@@ -157,6 +157,7 @@ class IssueRequest(BaseModel):
     employee_id: uuid.UUID
     template_id: uuid.UUID
     manual_values: dict[str, Any] = Field(default_factory=dict)
+    cc_emails: list[EmailStr] = Field(default_factory=list, max_length=10)
     as_of: date | None = Field(
         default=None,
         description=(
@@ -170,6 +171,7 @@ class BulkIssueRequest(BaseModel):
     template_id: uuid.UUID
     employee_ids: list[uuid.UUID] = Field(min_length=1, max_length=1000)
     manual_values: dict[str, Any] = Field(default_factory=dict)
+    cc_emails: list[EmailStr] = Field(default_factory=list, max_length=10)
     as_of: date | None = None
 
 
@@ -192,6 +194,7 @@ class LetterRead(BaseModel):
     has_pdf: bool
     has_signed_pdf: bool
     revoked_reason: str | None
+    cc_emails: list[str] = Field(default_factory=list)
     # ── In-portal acknowledgement (separate from e-signature) ──────────────
     acknowledged_at: datetime | None = None
     #: The name the employee typed when they accepted.

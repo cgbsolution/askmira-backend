@@ -1025,12 +1025,24 @@ async def _dispatch_one(
     if notification.channel in CHAT_CHANNELS:
         chat_fields, kept = await _chat_fields(session, notification, user)
 
+    cc_addresses: tuple[str, ...] = ()
+    if notification.channel is Channel.EMAIL:
+        raw_cc = (notification.payload or {}).get("_cc")
+        if isinstance(raw_cc, list):
+            mine = (user.email or "").strip().lower()
+            cc_addresses = tuple(
+                addr
+                for item in raw_cc
+                if (addr := str(item).strip().lower()) and addr != mine
+            )
+
     message = OutboundMessage(
         recipient_name=user.full_name,
         recipient_email=user.email,
         recipient_phone=phone or user.phone,
         subject=notification.rendered_subject,
         event_key=notification.event_key,
+        cc=cc_addresses,
         **email_fields,
         whatsapp_template_name=meta_template.meta_name if meta_template else None,
         whatsapp_language=meta_template.locale if meta_template else None,

@@ -230,6 +230,10 @@ class IssuedLetter(Base, UUIDMixin, TenantMixin, TimestampMixin):
     # The MANUAL values supplied at issuance, kept so the letter is
     # reproducible from its inputs.
     manual_values: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    #: Email addresses copied when this letter is issued or sent for acknowledgement.
+    cc_emails: Mapped[list] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False
+    )
     # The date the letter's EMPLOYEE and SALARY values were resolved as of.
     as_of_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

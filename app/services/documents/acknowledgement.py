@@ -318,12 +318,15 @@ async def request_acknowledgement(
         "letter_name": letter_name,
         "reference_number": letter.reference_number,
     }
+    notify_payload = {**payload, **letter_link.payload_for(letter)}
+    if letter.cc_emails:
+        notify_payload["_cc"] = list(letter.cc_emails)
     await notify(
         session,
         tenant_id=user.tenant_id,
         event_key="documents.letter.acknowledgement_requested",
         recipient_user_ids=recipients,
-        payload={**payload, **letter_link.payload_for(letter)},
+        payload=notify_payload,
         commit=False,
     )
     await session.commit()

@@ -207,6 +207,7 @@ async def issue(
         employee_id=payload.employee_id,
         template_id=payload.template_id,
         manual_values=payload.manual_values,
+        cc_emails=[str(addr) for addr in payload.cc_emails],
         as_of=payload.as_of,
         request=request,
     )
@@ -232,6 +233,7 @@ async def issue_bulk(
         template_id=payload.template_id,
         employee_ids=payload.employee_ids,
         manual_values=payload.manual_values,
+        cc_emails=[str(addr) for addr in payload.cc_emails],
         as_of=payload.as_of,
         request=request,
     )

@@ -121,6 +121,19 @@ register_event(
 )
 
 
+def _clean_cc(addresses: list[str] | None, *, exclude: set[str] | None = None) -> list[str]:
+    """Normalise, deduplicate and cap CC email addresses (matches joining forms)."""
+    skip = {a.strip().lower() for a in (exclude or set()) if a}
+    cleaned: list[str] = []
+    for raw in addresses or []:
+        addr = str(raw).strip().lower()
+        if addr and addr not in skip and addr not in cleaned:
+            cleaned.append(addr)
+        if len(cleaned) >= 10:
+            break
+    return cleaned
+
+
 async def notify_letter_issued(
     session: AsyncSession, user: User, letter: IssuedLetter, letter_name: str
 ) -> None:
@@ -150,16 +163,19 @@ async def notify_letter_issued(
     # Local: letter_link reads letters through this module.
     from app.services.documents import letter_link
 
+    payload = {
+        "letter_name": letter_name,
+        "reference_number": letter.reference_number,
+        **letter_link.payload_for(letter),
+    }
+    if letter.cc_emails:
+        payload["_cc"] = list(letter.cc_emails)
     await notify(
         session,
         tenant_id=user.tenant_id,
         event_key="documents.letter.issued",
         recipient_user_ids=recipients,
-        payload={
-            "letter_name": letter_name,
-            "reference_number": letter.reference_number,
-            **letter_link.payload_for(letter),
-        },
+        payload=payload,
         commit=False,
     )
 
@@ -1220,6 +1236,7 @@ async def issue_letter(
     employee_id: uuid.UUID,
     template_id: uuid.UUID,
     manual_values: dict | None = None,
+    cc_emails: list[str] | None = None,
     as_of: date | None = None,
     generate_pdf: bool = True,
     request: Request | None = None,
@@ -1298,6 +1315,7 @@ async def issue_letter(
         ) from exc
 
     reference = await allocate_reference_number(session, user, template.category, effective_as_of)
+    cc = _clean_cc(cc_emails, exclude={employee.work_email or "", employee.personal_email or ""})
 
     letter = IssuedLetter(
         tenant_id=user.tenant_id,
@@ -1310,6 +1328,7 @@ async def issue_letter(
         content_hash=content_hash(merged),
         letterhead=letterhead,
         manual_values=_serialise(context.manual),
+        cc_emails=cc,
         as_of_date=datetime.combine(effective_as_of, datetime.min.time(), tzinfo=UTC),
         status=(
             LetterStatus.PENDING_APPROVAL if template.requires_approval else LetterStatus.APPROVED
@@ -1352,6 +1371,7 @@ async def issue_letter(
             "employee_code": employee.employee_code,
             "template": f"{template.code} v{template.version}",
             "content_hash": letter.content_hash,
+            **({"cc_emails": cc} if cc else {}),
         },
         summary=f"Issued {template.category.value} letter {reference} to {employee.employee_code}",
         request=request,
@@ -1553,6 +1573,7 @@ async def issue_bulk(
     template_id: uuid.UUID,
     employee_ids: list[uuid.UUID],
     manual_values: dict | None = None,
+    cc_emails: list[str] | None = None,
     as_of: date | None = None,
     request: Request | None = None,
 ) -> BulkLetterJob:
@@ -1591,6 +1612,7 @@ async def issue_bulk(
         "template_id": template_id,
         "employee_ids": list(employee_ids),
         "manual_values": manual_values,
+        "cc_emails": _clean_cc(cc_emails),
         "as_of": as_of,
         "request": request,
     }
@@ -1651,6 +1673,7 @@ async def make_bulk_letters(
     manual_values: dict | None,
     as_of: date | None,
     request: Request | None,
+    cc_emails: list[str] | None = None,
 ) -> None:
     """Make a bulk job's letters, one by one, saving the job after each."""
     # Hold ids and scalars, not ORM objects: a failed letter rolls back, which
@@ -1674,6 +1697,7 @@ async def make_bulk_letters(
                 employee_id=employee_id,
                 template_id=template_id,
                 manual_values=manual_values,
+                cc_emails=cc_emails,
                 as_of=as_of,
                 request=request,
             )
@@ -1848,6 +1872,7 @@ async def _letter_reads(
                 or (acks.get(letter.id) and acks[letter.id].signed_copy_storage_key)
             ),
             revoked_reason=letter.revoked_reason,
+            cc_emails=list(letter.cc_emails or []),
             **_ack(letter),
         )
         for letter in letters

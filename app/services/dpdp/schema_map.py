@@ -701,7 +701,7 @@ TABLES: dict[str, TableClassification] = {
         # email_error: a mail server's refusal can name the address it refused.
         {"to_email": "identity", "cc_emails": "identity", "email_error": "identity"},
     ),
-    "issued_letters": _p(EMP, "documents"),
+    "issued_letters": _p(EMP, "documents", {"cc_emails": "identity"}),
     # ── Recruitment ─────────────────────────────────────────────────────────
     "candidates": _p(
         CAND,

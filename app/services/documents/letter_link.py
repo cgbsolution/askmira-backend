@@ -160,6 +160,7 @@ async def email_without_login(
         return 0
     sent = 0
     for address in addresses:
+        copied = tuple(a for a in (letter.cc_emails or []) if a and a.lower() != address.lower())
         try:
             await adapter.send(
                 OutboundMessage(
@@ -168,6 +169,7 @@ async def email_without_login(
                     recipient_phone=None,
                     subject=subject,
                     event_key=event_key,
+                    cc=copied,
                     **email_brand.as_message_fields(rendered),
                 )
             )
