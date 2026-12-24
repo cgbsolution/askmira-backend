@@ -343,10 +343,17 @@ STANDARD_TASKS: tuple[StandardTask, ...] = (
         -2,
     ),
     StandardTask(
-        "Issue ID card and access card",
-        "Photo ID and building access ready on the joining day.",
+        "Issue ID card",
+        "Photo ID card ready on the joining day.",
         OnboardingOwnerType.HR,
         0,
+    ),
+    StandardTask(
+        "Issue business card",
+        "Business card ordered and ready for the new joiner.",
+        OnboardingOwnerType.HR,
+        0,
+        is_mandatory=False,
     ),
     StandardTask(
         "Welcome meeting with your manager",

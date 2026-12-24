@@ -49,7 +49,7 @@ from app.schemas.onboarding import (
     TemplateUpdate,
 )
 from app.services import uploads
-from app.services.onboarding import joiners, joining_forms, linked_hires
+from app.services.onboarding import announcements, joiners, joining_forms, linked_hires
 from app.services.onboarding import service as onboarding
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -399,6 +399,17 @@ async def start_plan(
     return PlanDetail(**await onboarding.plan_detail(session, user, plan.id))
 
 
+@router.get("/joiners/announcement-count", dependencies=HR_ONLY)
+async def announcement_count(
+    legal_entity_id: uuid.UUID, user: CurrentUser, session: DbSession
+) -> dict[str, int]:
+    """Active employees with a work email in one legal entity of this workspace."""
+    count = await announcements.count_legal_entity_recipients(
+        session, user.tenant_id, legal_entity_id
+    )
+    return {"count": count}
+
+
 @router.post(
     "/joiners",
     response_model=JoinerCreated,
@@ -411,6 +422,17 @@ async def add_joiner(
     """Add a new joiner: their record, checklist and login, in one transaction."""
     created = await joiners.add_joiner(session, user, payload, request=request)
     await session.commit()
+    if payload.notify_manager or payload.notify_active_employees:
+        sent, error = await announcements.send_joining_announcements(
+            session,
+            user,
+            created.employee_id,
+            notify_manager=payload.notify_manager,
+            notify_active_employees=payload.notify_active_employees,
+            request=request,
+        )
+        created.announcement_sent = sent
+        created.announcement_error = error
     return created
 
 

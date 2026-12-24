@@ -183,6 +183,10 @@ class JoinerCreate(BaseModel):
     #: Admins only: a login linked to the record, at the work email.
     create_login: bool = False
     send_welcome_email: bool = True
+    #: Email the joiner's reporting manager (same workspace).
+    notify_manager: bool = False
+    #: Email active employees in the exact same workspace and legal entity.
+    notify_active_employees: bool = False
     #: Their work week (weekly offs, alternate Saturdays) from the joining date.
     #: Null: the company's work week.
     shift_id: uuid.UUID | None = None
@@ -218,6 +222,10 @@ class JoinerCreated(BaseModel):
     shift_name: str | None = None
     #: What a joining form filled in, in words ("Addresses", "Not copied: …").
     copied_from_form: list[str] = Field(default_factory=list)
+    #: How many joining announcement emails went out (manager / legal entity).
+    announcement_sent: int = 0
+    #: Set when a requested announcement could not be sent completely.
+    announcement_error: str | None = None
 
 
 class PlanCancel(BaseModel):
